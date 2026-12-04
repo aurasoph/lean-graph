@@ -18,6 +18,7 @@ import LeanGraphTest.WithSorry.Thm
 
 -- Test suites
 import LeanGraphTest.RegressionTests
+import LeanGraphTest.ProofDepsTests
 import LeanGraphTest.UnifiedGraphTests
 import LeanGraphTest.FilteringTests
 

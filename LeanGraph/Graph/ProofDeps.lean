@@ -25,6 +25,32 @@ For definitions: dependencies from the definition body
 
 namespace Lean.Environment
 
+private def irreducibleDefDeps (env : Environment) (name : Name) (value : Expr) :
+    Array Name := Id.run do
+  let .str pre s := name | return #[]
+  let sibling := .str pre (s ++ "_def")
+  let some (.thmInfo lemmaInfo) := env.find? sibling | return #[]
+  -- Mathlib emits a primitive projection from an opaque Subtype (Eq definition).
+  -- Also accept the equivalent Subtype.val application.
+  let some wrapper := (match value.consumeMData with
+    | .proj ``Subtype 0 wrapper => some wrapper
+    | .app fn wrapper => if fn.getAppFn.isConstOf ``Subtype.val then some wrapper else none
+    | _ => none) | return #[]
+  let .const wrapperName _ := wrapper.consumeMData | return #[]
+  let some (.opaqueInfo wrapperInfo) := env.find? wrapperName | return #[]
+  let .app subtype predicate := wrapperInfo.type.consumeMData | return #[]
+  unless subtype.getAppFn.isConstOf ``Subtype do return #[]
+  let .app eq body := predicate.consumeMData | return #[]
+  unless eq.getAppFn.isConstOf ``Eq do return #[]
+  let .const bodyName _ := body.consumeMData | return #[]
+  let some (.defnInfo bodyInfo) := env.find? bodyName | return #[]
+  -- These constants already occur behind the wrapper, so the sibling cannot
+  -- introduce a forward dependency that leads back to this definition.
+  let wrapperDeps := wrapperInfo.type.getUsedConstantsAsSet
+  let bodyDeps := bodyInfo.value.getUsedConstantsAsSet
+  return lemmaInfo.type.getUsedConstants.filter fun dep =>
+    dep != name && dep != sibling && (wrapperDeps.contains dep || bodyDeps.contains dep)
+
 /--
 Raw value dependencies of a constant: the constants used in its body/value, with
 no filtering and no expand-through. Theorems and definitions use their value's
@@ -36,19 +62,8 @@ public def valueDeps (env : Environment) (name : Name) (info : ConstantInfo) : A
   match info with
   | .thmInfo val => val.value.getUsedConstants
   | .defnInfo val =>
-    -- `irreducible_def` (Mathlib.Tactic.IrreducibleDef) wraps the actual body
-    -- in an opaque Subtype, so val.value is just `Subtype.val wrapped` and
-    -- getUsedConstants returns only the opaque wrapper, not the real body.
-    -- The command also generates a `{name}_def` sibling theorem whose TYPE is
-    -- `name = actual_body_expr`. Walking that type recovers the hidden deps.
     let direct := val.value.getUsedConstants
-    let irredDeps : Array Name :=
-      match name with
-      | .str pre s =>
-        match env.find? (.str pre (s ++ "_def")) with
-        | some (.thmInfo defLemma) => defLemma.type.getUsedConstants
-        | _ => #[]
-      | _ => #[]
+    let irredDeps := irreducibleDefDeps env name val.value
     (direct ++ irredDeps).toList.eraseDups.toArray
   | _ => match info.value? with
     | some v => v.getUsedConstants
