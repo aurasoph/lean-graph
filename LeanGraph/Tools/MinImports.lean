@@ -7,7 +7,6 @@ Authors: Kim Morrison, Paul Lezeau
 module
 
 public meta import Lean.Elab.Command
-public meta import Lean.Widget.UserWidget
 public meta import LeanGraph.Imports.RequiredModules
 public meta import LeanGraph.Imports.Redundant
 
@@ -45,8 +44,10 @@ and is not aware of syntax and tactics,
 so the results will likely need to be adjusted by hand.
 -/
 elab "#min_imports" : command => do
-  let imports := (← getEnv).minimalRequiredModules.qsort (·.toString < ·.toString)
-    |>.toList.map (fun n => "public import " ++ n.toString)
+  let env ← getEnv
+  let prefixStr := if env.header.isModule then "public import " else "import "
+  let imports := env.minimalRequiredModules.qsort (·.toString < ·.toString)
+    |>.toList.map (fun n => prefixStr ++ n.toString)
   logInfo <| Format.joinSep imports "\n"
 
 -- deprecated since 2024-07-06

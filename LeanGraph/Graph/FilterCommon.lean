@@ -7,16 +7,11 @@ module
 
 public import Lean.Environment
 public import Lean.CoreM
-import Lean.Meta.Instances
-import Lean.AuxRecursor
 import Lean.ProjFns
-import Lean.DeclarationRange
-import Lean.Meta.Match.MatcherInfo
-import Lean.Meta.Match.MatchEqsExt
 import Lean.Structure
 import LeanGraph.Graph.Origin
 
-open Lean Meta
+open Lean
 
 /-!
 # Common Filtering Logic for Dependency Graphs
@@ -65,18 +60,23 @@ public def isExplicitAPI (env : Environment) (name : Name) : Bool :=
       | some parentRanges =>
         ranges.selectionRange.pos != parentRanges.selectionRange.pos
 
-private partial def isTransitiveStructureAncestor
-    (env : Environment) (structName : Name) (targetName : Name)
-    (visited : NameSet := {}) : Bool :=
-  if visited.contains structName then false
-  else
-    match getStructureInfo? env structName with
-    | none => false
-    | some info =>
-      let visited := visited.insert structName
-      info.parentInfo.any fun p =>
-        p.structName == targetName ||
-        isTransitiveStructureAncestor env p.structName targetName visited
+private def isTransitiveStructureAncestor
+    (env : Environment) (structName : Name) (targetName : Name) : Bool := Id.run do
+  let mut visited : Std.HashSet Name := {}
+  let mut stack : Array Name := #[structName]
+  while !stack.isEmpty do
+    let some cur := stack.back? | break
+    stack := stack.pop
+    let (seen, visited') := visited.containsThenInsert cur
+    visited := visited'
+    if seen then continue
+    if let some info := getStructureInfo? env cur then
+      for p in info.parentInfo do
+        if p.structName == targetName then
+          return true
+        if !visited.contains p.structName then
+          stack := stack.push p.structName
+  return false
 
 private def isClassDeclaration (env : Environment) (structName : Name) : Bool :=
   match getStructureInfo? env structName with
@@ -96,20 +96,22 @@ private def isStructureParentAccessor (env : Environment) (name : Name) : Bool :
     if sinfo.parentInfo.any (fun p => p.projFn == name) then
       true
     else
-      let lastComp := name.getString!
-      if lastComp.startsWith "to" && lastComp.length > 2 then
-        let stripped := lastComp.toRawSubstring.drop 2 |>.toString
-        if stripped.startsWith "OfNat" && stripped.any Char.isDigit then
-          (getStructureInfo? env name.getPrefix).isSome
-        else if isClassDeclaration env name.getPrefix then
-          true
+      match name with
+      | .str _ lastComp =>
+        if lastComp.startsWith "to" && lastComp.length > 2 then
+          let stripped := (lastComp.drop 2).toString
+          if stripped.startsWith "OfNat" && stripped.any Char.isDigit then
+            true
+          else if isClassDeclaration env name.getPrefix then
+            true
+          else
+            let targetName := Name.str Name.anonymous stripped
+            match getStructureInfo? env targetName with
+            | none => false
+            | some _ => isTransitiveStructureAncestor env name.getPrefix targetName
         else
-          let targetName := Name.str Name.anonymous stripped
-          match getStructureInfo? env targetName with
-          | none => false
-          | some _ => isTransitiveStructureAncestor env name.getPrefix targetName
-      else
-        false
+          false
+      | _ => false
 
 /--
 Get the "parent" declaration for a compiler-generated declaration.
@@ -141,8 +143,12 @@ public def getParentDeclaration (env : Environment) (name : Name) : Name :=
 /-- Detect if a name follows the anonymous-instance naming convention (`inst*` or `.inst*`).
 Used as a fast pre-filter; named instances are caught by `isInstanceCore`. -/
 public def isLikelyInstance (name : Name) : Bool :=
-  let s := (privateToUserName name).toString
-  s.startsWith "inst" || (s.splitOn ".inst").length > 1
+  hasInstComponent (privateToUserName name)
+where
+  hasInstComponent : Name → Bool
+    | .anonymous => false
+    | .num pre _ => hasInstComponent pre
+    | .str pre s => s.startsWith "inst" || hasInstComponent pre
 
 /--
 Whether a declaration should appear as a node in the dependency graph.
@@ -199,29 +205,32 @@ public def applyFiltering (env : Environment) (deps : Array Name)
     else shouldIncludeConstant env n includeAll
 
   let mut result : Array Name := #[]
-  let mut resultSeen : NameSet := {}
+  let mut resultSeen : Std.HashSet Name := {}
+  let mut dfsSeen : Std.HashSet Name := {}
 
   for startDep in deps do
     let mut stack : Array Name := #[startDep]
-    let mut dfsSeen : NameSet := {}
 
     while !stack.isEmpty do
-      let dep := stack.back!
+      let some dep := stack.back? | break
       stack := stack.pop
 
-      if dfsSeen.contains dep then continue
-      dfsSeen := dfsSeen.insert dep
+      let (seen, dfsSeen') := dfsSeen.containsThenInsert dep
+      dfsSeen := dfsSeen'
+      if seen then continue
 
       if shouldInclude dep then
-        if !resultSeen.contains dep then
+        let (has, resultSeen') := resultSeen.containsThenInsert dep
+        resultSeen := resultSeen'
+        if !has then
           result := result.push dep
-          resultSeen := resultSeen.insert dep
       else
         let parent := getParentDeclaration env dep
-        if parent != dep && env.contains parent then
-          if shouldInclude parent && !resultSeen.contains parent then
+        if parent != dep && env.contains parent && shouldInclude parent then
+          let (has, resultSeen') := resultSeen.containsThenInsert parent
+          resultSeen := resultSeen'
+          if !has then
             result := result.push parent
-            resultSeen := resultSeen.insert parent
 
         if isProof &&
            !isProjectionFn env dep &&
@@ -233,14 +242,17 @@ public def applyFiltering (env : Environment) (deps : Array Name)
               | .defnInfo val => val.value.getUsedConstants
               | _ => #[]
             for subDep in subDeps do
-              stack := stack.push subDep
+              if !dfsSeen.contains subDep then
+                stack := stack.push subDep
 
   return result
 
+/-- Filters `deps` with parent redirection (non-proof mode). Shorthand for `applyFiltering`. -/
 public def applyTransitiveClosure (env : Environment) (deps : Array Name)
     (includeAll : Bool := false) : CoreM (Array Name) :=
   applyFiltering env deps includeAll false
 
+/-- Filters `deps` with expand-through closure for proof/value bodies. Shorthand for `applyFiltering`. -/
 public def applyTransitiveClosureForProofDeps (env : Environment) (deps : Array Name)
     (includeAll : Bool := false) : CoreM (Array Name) :=
   applyFiltering env deps includeAll true

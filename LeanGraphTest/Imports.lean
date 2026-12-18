@@ -16,7 +16,7 @@ LeanGraph.Imports.RequiredModules
 #guard_msgs in
 #redundant_imports
 
-/-- info: public import LeanGraph.Imports.Redundant -/
+/-- info: import LeanGraph.Imports.Redundant -/
 #guard_msgs in
 #min_imports
 

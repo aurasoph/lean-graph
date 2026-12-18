@@ -1,5 +1,6 @@
 /-
 Copyright (c) 2025 Kim Morrison. All rights reserved.
+Modifications (c) 2026 Evan Wang. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Kim Morrison
 -/
@@ -10,79 +11,64 @@ public import Lean.Elab.ParseImportsFast
 /-!
 # Source-File-Based Import Analysis
 
-This module provides functions for analyzing imports by parsing source files directly,
-as an alternative to the Environment-based functions in `LeanGraph.Imports`.
+Analyzes imports by parsing source files directly, as an alternative to the
+`Environment`-based functions in `LeanGraph.Imports`.
 
-## Functions
-
-- `findImportsFromSource`: Parse direct imports from a single file
-- `findTransitiveImportsFromSource`: Compute transitive closure of imports from source files
+- `findImportsFromSource`: parses direct imports from a single file.
+- `findTransitiveImportsFromSource`: computes the transitive closure of imports
+  starting from a source file.
 -/
 
 open Lean System
 
 /--
-Parse all imports in a source file at `path` and return their module names.
+Parses all imports in the source file at `path` and returns their module names
+(excluding `Init`).
 
-This is a thin wrapper around `Lean.parseImports'` that:
-- Reads the file from disk
-- Parses the import statements
-- Filters out `Init` (part of the prelude)
-
-Note: This only sees syntactic imports in the source file.
-It does not account for what declarations are actually used.
+Note: this only sees syntactic imports in the source file, not which declarations
+are actually used.
 -/
 public def findImportsFromSource (path : System.FilePath) : IO (Array Name) := do
-  return (← Lean.parseImports' (← IO.FS.readFile path) path.toString).imports
-    |>.map (·.module) |>.erase `Init
+  return ((← Lean.parseImports' (← IO.FS.readFile path) path.toString).imports.map (·.module)).erase
+    `Init
 
 /--
-Compute the transitive closure of imports starting from a source file.
+Computes the transitive closure of imports starting from `startPath` by recursively
+parsing source files on disk.
 
-Returns a `NameSet` of all modules that are transitively imported by the given file,
-by recursively parsing source files.
-
-**Example:**
-```lean
--- Get all transitive Mathlib imports
-let imports ← findTransitiveImportsFromSource "Mathlib/Algebra/Ring/Basic.lean" (some `Mathlib)
-
--- Get all transitive imports regardless of namespace
-let allImports ← findTransitiveImportsFromSource "MyFile.lean"
-```
+When `rootFilter` is `some root`, only modules whose root component equals `root`
+are traversed and returned.
 -/
 public def findTransitiveImportsFromSource
-  (startPath : System.FilePath)
-  (rootFilter : Option Name := none)
-  : IO NameSet := do
-  let mut visited : NameSet := {}
-  let mut queue := #[]
-
-  -- Initialize with direct imports from the start file
-  for imp in ← findImportsFromSource startPath do
+    (startPath : System.FilePath)
+    (rootFilter : Option Name := none) : IO NameSet := do
+  let matchesFilter (imp : Name) : Bool :=
     match rootFilter with
-    | some root => if imp.getRoot == root then queue := queue.push imp
-    | none => queue := queue.push imp
+    | some root => imp.getRoot == root
+    | none      => true
 
-  -- Process queue with BFS
-  while h : queue.size > 0 do
-    let module := queue[0]
-    queue := queue.eraseIdx 0
+  let mut visited : Std.HashSet Name := {}
+  let mut result : NameSet := {}
+  let mut queue : Array Name := #[]
 
-    if visited.contains module then continue
-    visited := visited.insert module
+  for imp in ← findImportsFromSource startPath do
+    if matchesFilter imp then
+      queue := queue.push imp
 
-    -- Convert module name to file path
-    let path := System.mkFilePath (module.components.map (·.toString)) |>.addExtension "lean"
+  let mut head : Nat := 0
+  while h : head < queue.size do
+    let mod := queue[head]
+    head := head + 1
 
+    let (seen, visited') := visited.containsThenInsert mod
+    visited := visited'
+    if seen then continue
+    result := result.insert mod
+
+    let path := (System.mkFilePath (mod.components.map (·.toString))).addExtension "lean"
     if ← path.pathExists then
       for imp in ← findImportsFromSource path do
-        match rootFilter with
-        | some root =>
-          if imp.getRoot == root && !visited.contains imp then
-            queue := queue.push imp
-        | none =>
-          if !visited.contains imp then
-            queue := queue.push imp
+        if matchesFilter imp && !visited.contains imp then
+          queue := queue.push imp
 
-  return visited
+  return result

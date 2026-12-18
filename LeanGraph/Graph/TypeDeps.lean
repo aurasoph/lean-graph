@@ -8,13 +8,10 @@ module
 
 public import Lean.Environment
 public import Lean.CoreM
-public import LeanGraph.Graph.FilterCommon
 public import LeanGraph.Types
-import Lean.Data.NameMap.Basic
-import Lean.Meta.Match.MatcherInfo
-import Lean.Structure
+import LeanGraph.Graph.FilterCommon
 
-open Lean Meta
+open Lean
 open LeanGraph.Types
 
 /-!
@@ -54,9 +51,9 @@ private def SigCtx.pack (ctx : SigCtx) : UInt8 :=
 
 private def recordDep (name : Name) (ctx : SigCtx)
     (acc : NameMap SigEdgeMeta) : NameMap SigEdgeMeta :=
-  match acc.find? name with
-  | none          => acc.insert name ctx.meta
-  | some existing => acc.insert name (existing.merge ctx.meta)
+  acc.alter name fun
+    | none          => some ctx.meta
+    | some existing => some (existing.merge ctx.meta)
 
 /--
 Walk `root` collecting all referenced constants with per-edge signature metadata.
@@ -68,7 +65,7 @@ private def collectDeps (root : Expr) : NameMap SigEdgeMeta := Id.run do
   let mut acc : NameMap SigEdgeMeta := {}
   let mut stack : Array (Expr × SigCtx) := #[(root, {})]
   while !stack.isEmpty do
-    let (e, ctx) := stack.back!
+    let some (e, ctx) := stack.back? | break
     stack := stack.pop
     match e with
     | .const name _ =>
@@ -76,13 +73,14 @@ private def collectDeps (root : Expr) : NameMap SigEdgeMeta := Id.run do
     | .bvar _ | .fvar _ | .sort _ | .lit _ | .mvar _ =>
       continue
     | _ =>
-      let key := (e, ctx.pack)
-      if visited.contains key then
+      let (seen, visited') := visited.containsThenInsert (e, ctx.pack)
+      visited := visited'
+      if seen then
         continue
-      visited := visited.insert key
       match e with
       | .forallE _ dom body bi =>
-        let hypCtx  : SigCtx := { position := .hyp, binderKind := bi, appRole := .arg, viaProj := ctx.viaProj }
+        let hypCtx : SigCtx :=
+          { position := .hyp, binderKind := bi, appRole := .arg, viaProj := ctx.viaProj }
         let bodyCtx : SigCtx := { ctx with position := .conclusion }
         stack := stack.push (body, bodyCtx)
         stack := stack.push (dom, hypCtx)
@@ -107,7 +105,7 @@ private def collectDeps (root : Expr) : NameMap SigEdgeMeta := Id.run do
 
 /-- Raw type/signature dependencies of an arbitrary `Expr`, with per-edge metadata. -/
 public def rawSigEdgesExpr (e : Expr) : Array (Name × SigEdgeMeta) :=
-  (collectDeps e).toList.toArray
+  (collectDeps e).foldl (init := #[]) fun acc name em => acc.push (name, em)
 
 /-- Raw type/signature dependencies of a constant: every constant appearing in its
 type, with per-edge metadata, no filtering and no parent-redirect. -/
@@ -123,7 +121,7 @@ inclusion check, redirecting each to its meaningful parent when one is included.
 public def filterSigEdges (env : Environment) (edges : Array (Name × SigEdgeMeta))
     (includeAll : Bool) : Array (Name × SigEdgeMeta) := Id.run do
   let mut result : Array (Name × SigEdgeMeta) := #[]
-  let mut seen : NameSet := {}
+  let mut seen : Std.HashSet Name := {}
   for (name, em) in edges do
     if seen.contains name then continue
     if shouldIncludeConstant env name includeAll then
@@ -138,6 +136,7 @@ public def filterSigEdges (env : Environment) (edges : Array (Name × SigEdgeMet
         seen := seen.insert parent
   return result
 
+/-- Builds the filtered type-signature dependency graph for all included declarations in `env`. -/
 public def typeDepsGraph (env : Environment) (includeAll : Bool := false) :
     CoreM (NameMap (Array (Name × SigEdgeMeta))) :=
   return env.constants.fold (init := {}) fun graph name info =>

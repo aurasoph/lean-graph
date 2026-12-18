@@ -17,9 +17,7 @@ import Lean.Elab.Util
 import Lean.Meta.Eqns
 import Lean.Meta.Instances
 import Lean.Meta.Match.MatcherInfo
-import Lean.MonadEnv
 import Lean.ProjFns
-import Lean.ResolveName
 import Lean.Structure
 
 open Lean
@@ -78,25 +76,45 @@ public structure DeclOrigin where
   projections : Array Name := #[]
   deriving Inhabited, BEq, Repr
 
+/-- Bit flag: declaration is compiler- or kernel-generated. -/
 public def flagGenerated      : UInt16 := 0x0001
+/-- Bit flag: declaration has source ranges and is not generated. -/
 public def flagUserWritten    : UInt16 := 0x0002
+/-- Bit flag: declaration has a `_private.*` kernel name. -/
 public def flagPrivate        : UInt16 := 0x0004
+/-- Bit flag: declaration is registered as a typeclass instance. -/
 public def flagInstance       : UInt16 := 0x0008
+/-- Bit flag: declaration is a structure projection function. -/
 public def flagProjection     : UInt16 := 0x0010
+/-- Bit flag: declaration is marked `meta`. -/
 public def flagMeta           : UInt16 := 0x0020
+/-- Bit flag: declaration is tactic, macro, or parser/syntax infrastructure. -/
 public def flagTacticOrSyntax : UInt16 := 0x0040
+/-- Bit flag: declaration is an auto-generated equation theorem. -/
 public def flagEqnThm         : UInt16 := 0x0080
+/-- Bit flag: declaration is a reserved name. -/
 public def flagReserved       : UInt16 := 0x0100
 
+/-- Returns `true` if `o` is compiler- or kernel-generated. -/
 public def DeclOrigin.generated        (o : DeclOrigin) : Bool := (o.flags &&& flagGenerated) != 0
+/-- Returns `true` if `o` has source ranges and is not generated. -/
 public def DeclOrigin.userWritten      (o : DeclOrigin) : Bool := (o.flags &&& flagUserWritten) != 0
+/-- Returns `true` if `o` is a `private` declaration. -/
 public def DeclOrigin.isPrivate        (o : DeclOrigin) : Bool := (o.flags &&& flagPrivate) != 0
+/-- Returns `true` if `o` is a typeclass instance. -/
 public def DeclOrigin.isInstance       (o : DeclOrigin) : Bool := (o.flags &&& flagInstance) != 0
+/-- Returns `true` if `o` is a structure projection function. -/
 public def DeclOrigin.isProjection     (o : DeclOrigin) : Bool := (o.flags &&& flagProjection) != 0
+/-- Returns `true` if `o` is marked `meta`. -/
 public def DeclOrigin.isMeta           (o : DeclOrigin) : Bool := (o.flags &&& flagMeta) != 0
-public def DeclOrigin.isTacticOrSyntax (o : DeclOrigin) : Bool := (o.flags &&& flagTacticOrSyntax) != 0
+/-- Returns `true` if `o` is tactic, macro, or parser/syntax infrastructure. -/
+public def DeclOrigin.isTacticOrSyntax (o : DeclOrigin) : Bool :=
+  (o.flags &&& flagTacticOrSyntax) != 0
+/-- Returns `true` if `o` is an equation theorem. -/
 public def DeclOrigin.isEqnThm         (o : DeclOrigin) : Bool := (o.flags &&& flagEqnThm) != 0
+/-- Returns `true` if `o` is a reserved name. -/
 public def DeclOrigin.isReserved       (o : DeclOrigin) : Bool := (o.flags &&& flagReserved) != 0
+/-- Returns `true` if `o` has persisted source declaration ranges. -/
 public def DeclOrigin.hasDeclRanges    (o : DeclOrigin) : Bool := o.range?.isSome
 
 /-! ### Structural tactic-object detection
@@ -124,7 +142,7 @@ public def buildElabDeclSet (env : Environment) : Std.HashSet Name := Id.run do
   s := mac.declNames.fold  (init := s) fun acc n => acc.insert n
   return s
 
-private partial def piBody : Expr → Expr
+private def piBody : Expr → Expr
   | .forallE _ _ b _ => piBody b
   | .mdata _ b       => piBody b
   | e => e

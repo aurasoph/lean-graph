@@ -33,7 +33,7 @@ Combines all 6 edge types into one queryable database:
 | `def` | Definition invocations |
 | `docref` | Docstring references |
 
-By default, you get ~321k declarations (human-written code only). With `--include-aux`, you get all declarations including compiler machinery.
+By default, `--mode unified` emits the **raw, unfiltered kernel dependency graph** (~321k declarations in Mathlib4, matching `getUsedConstants`). Pass `--readable` for the filtered, human-written view (~46k declarations, adding structure/field/docref overlays), or `--readable --include-aux` to keep overlays while bypassing declaration filtering.
 
 ### Node schema (NDJSON)
 
@@ -55,7 +55,7 @@ Each line of the NDJSON file is one JSON object:
 | Field | Type | Description |
 |-------|------|-------------|
 | `name` | string | Fully qualified Lean declaration name |
-| `decl_type` | string | `def`, `thm`, `inst`, `axiom`, `opaque`, `inductive`, `structure`, `class` |
+| `decl_type` | string | `def`, `thm`, `inst`, `axiom`, `opaque`, `ind`, `ctor`, `quot`, `rec`, `struct`, `class`, `other` |
 | `module` | string | Lean module the declaration is defined in |
 | `in_degree` | int | Number of other declarations that reference this one |
 | `is_instance` | bool | Whether the declaration is a registered typeclass instance |
@@ -235,6 +235,8 @@ so downstream `module` files don't need `import all`.
 - `buildReverseIndex g (includeOverlays := false)` maps each dependency to its users.
 - `bfs seeds next (maxDepth?)` is a breadth-first search that returns `(name, depth, parent?)`,
   attributing each node to its shallowest parent.
+- `bfsTagged seeds primary secondary (maxDepth?)` traverses two edge functions without allocating
+  concatenated neighbor arrays, returning `(name, depth, Option (parent × isSecondary))`.
 - `commandSiblings` / `commandSiblingsFromEnv` group declarations that come from the same
   source command (`@[to_additive]` twins, `where` helpers, inductive + ctors).
 - `affectedModules env seeds inScope` gives the reverse import closure in topological order.
@@ -246,9 +248,12 @@ so downstream `module` files don't need `import all`.
 `IndexedSnapshot` is a dense, `UInt32`-indexed graph. It stores the module DAG,
 per-node module/flags/range, and CSR arrays for reverse dependencies and command siblings.
 
-- `IndexedSnapshot.build env graph origins scopes`, then `save path` / `load path`
+- `IndexedSnapshot.build env graph origins scopes` (or `IndexedSnapshot.buildWith` when
+  `revMap` and `sibMap` are already computed), then `save path` / `load path`
   (or `toBytes` / `fromBytes`). The binary format is versioned (`LGSN` v1), and `fromBytes`
   rejects corrupt input with an error instead of panicking.
+- Snapshot identity & validation: `fnv1a64`, `IndexedSnapshot.moduleFingerprint` (deterministic
+  64-bit FNV-1a hash of `scopes` and `modules`), and `IndexedSnapshot.validateForPlan`.
 - Queries that need no `Environment`: `bfsReverseWithSiblings`, `affectedModules`,
   `resolveUserName` (handles private names and `«»` quoting), `revNeighbors`, `sibNeighbors`,
   `moduleOf?`, `moduleIdxOf?`.
@@ -270,6 +275,12 @@ per-node module/flags/range, and CSR arrays for reverse dependencies and command
 - `IndexedSnapshot.stats : SnapshotStats` returns `nodeCount`, `moduleCount`, `revEdgeCount`,
   `sibEdgeCount`, `userWrittenCount`, and `privateCount`. `SnapshotStats` also has `render`
   and a `ToString` instance.
+
+## Testing
+
+```bash
+lake test
+```
 
 ## License
 

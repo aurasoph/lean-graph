@@ -24,30 +24,35 @@ Useful for import hygiene and minimizing unnecessary dependencies.
 namespace Lean.Environment
 
 /--
-Return the redundant imports (i.e. those transitively implied by another import)
-amongst a candidate list of imports.
+Returns the subset of `imports` that are transitively implied by another module in `imports`.
 -/
-public partial def findRedundantImports (env : Environment) (imports : Array Name) : NameSet :=
-  let run := visit env.importGraph imports
-  let (_, seen) := imports.foldl (fun ⟨v, s⟩ n => run v s n) ({}, {})
-  seen
-where
-  visit (Γ) (targets) (visited) (seen) (n) : NameSet × NameSet :=
-    if visited.contains n then
-      (visited, seen)
-    else
-      let imports := (Γ.find? n).getD #[]
-      let (visited', seen') := imports.foldl (fun ⟨v, s⟩ t => visit Γ targets v s t) (visited, seen)
-      (visited'.insert n,
-        imports.foldl (fun s t => if targets.contains t then s.insert t else s) seen')
+public def findRedundantImports (env : Environment) (imports : Array Name) : NameSet := Id.run do
+  let graph := env.importGraph
+  let targetSet : Std.HashSet Name :=
+    imports.foldl (init := Std.HashSet.emptyWithCapacity imports.size) (·.insert ·)
+  let mut visited : Std.HashSet Name := {}
+  let mut redundant : NameSet := {}
+  let mut stack : Array Name := imports
+  while !stack.isEmpty do
+    let some mod := stack.back? | break
+    stack := stack.pop
+    let (seen, visited') := visited.containsThenInsert mod
+    visited := visited'
+    if seen then continue
+    for dep in (graph.find? mod).getD #[] do
+      if targetSet.contains dep then
+        redundant := redundant.insert dep
+      if !visited.contains dep then
+        stack := stack.push dep
+  return redundant
 
 end Lean.Environment
 
 /--
-Return the redundant imports (i.e. those transitively implied by another import)
-of a specified module (or the current module if `none` is specified).
+Returns the redundant imports (those transitively implied by another import)
+of module `n?`, or of the current module when `n?` is `none`.
 -/
 public def redundantImports (n? : Option Name := none) : CoreM NameSet := do
   let env ← getEnv
-  let imports := env.importsOf (n?.getD (env.header.mainModule))
+  let imports := env.importsOf (n?.getD env.header.mainModule)
   return env.findRedundantImports imports

@@ -27,6 +27,16 @@ public structure Point where
   y : Nat
   deriving BEq, Repr
 
+/-- A structure extending `Point` with a label, testing `extends` edges. -/
+public structure LabeledPoint extends Point where
+  label : String
+
+/-- A structure with a custom constructor referencing `Point`, testing `field` and `docref` edges. -/
+public structure CustomBox where
+  mkCustom ::
+  origin : Point
+  count : Nat
+
 /-- Typeclass for testing class and instance classification. -/
 public class HasWeight (α : Type) where
   weight : α → Nat

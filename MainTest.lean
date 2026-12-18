@@ -4,7 +4,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Evan Wang
 -/
 
-import Lean
+import Lean.Environment
 import LeanGraphTest.ModulePublicApiTest
 import LeanGraphTest.ProofDepsTests
 import LeanGraphTest.UnifiedGraphTests
@@ -12,11 +12,12 @@ import LeanGraphTest.FilteringTests
 import LeanGraphTest.RegressionTests
 import LeanGraphTest.OverlayModuleTests
 import LeanGraphTest.PerfAndQueryTests
+import LeanGraphTest.ExportAndGraphTests
 
 /-!
 # Test Executable
 
-Entry point for the LeanGraph test suite. Run with: `lake exe test`
+Entry point for the LeanGraph test suite. Run with: `lake test` or `lake exe test`.
 -/
 
 open Lean
@@ -51,6 +52,7 @@ def main : IO UInt32 := do
   failures := failures + (← runSuite "FilteringTests" (LeanGraphTest.runFilteringTests env))
   failures := failures + (← runSuite "OverlayModuleTests" (LeanGraphTest.OverlayModule.runOverlayModuleTests env))
   failures := failures + (← runSuite "PerfAndQueryTests" (LeanGraphTest.PerfAndQuery.runPerfAndQueryTests env))
+  failures := failures + (← runSuite "ExportAndGraphTests" (LeanGraphTest.ExportAndGraph.runExportAndGraphTests env))
   failures := failures + (← runSuite "RegressionTests.testFilteringAPIs" (do
     let _ ← LeanGraphTest.testFilteringAPIs.toIO
       { fileName := "<test>", fileMap := default } { env }))

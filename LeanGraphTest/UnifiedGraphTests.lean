@@ -190,12 +190,9 @@ private def testSnapshotSuite (env : Environment) (gFixtures : UnifiedGraph) : I
   assertSnapshotEq "Fixtures round-trip" snapBuilt snap
 
   -- 2. Disk persistence round-trip (save / load)
-  let tmpPath : System.FilePath := "/tmp/leangraph-snapshot-unit-test.lgsn"
-  snapBuilt.save tmpPath
-  let snapLoaded ← try
+  let snapLoaded ← IO.FS.withTempFile fun _ tmpPath => do
+    snapBuilt.save tmpPath
     IndexedSnapshot.load tmpPath
-  finally
-    try IO.FS.removeFile tmpPath catch _ => pure ()
   assertSnapshotEq "Fixtures save/load" snapBuilt snapLoaded
 
   -- 3. Synthetic snapshot round-trip (empty + unicode + numeric Name + noModule + guillemet resolution)

@@ -155,12 +155,9 @@ private def testSyntheticOverlay : IO Unit := do
   check (ovRt.stats == ov.stats) "stats must survive overlay round-trip"
 
   -- Disk round-trip (save / load).
-  let tmpPath : System.FilePath := "/tmp/leangraph-overlay-unit-test.bin"
-  ov.save tmpPath
-  let ovLoaded ← try
+  let ovLoaded ← IO.FS.withTempFile fun _ tmpPath => do
+    ov.save tmpPath
     IndexedSnapshot.load tmpPath
-  finally
-    try IO.FS.removeFile tmpPath catch _ => pure ()
   assertSnapEq "synthetic overlay save/load" ov ovLoaded
 
   -- Malformed reverse CSR (missing offsets) is rebuilt cleanly to `n + 1` offsets.

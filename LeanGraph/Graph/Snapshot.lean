@@ -7,9 +7,9 @@ module
 
 public import Lean.Environment
 public import LeanGraph.Types
-public import LeanGraph.Lean.Environment
 public import LeanGraph.Graph.Origin
-public import LeanGraph.Graph.Query
+import LeanGraph.Lean.Environment
+import LeanGraph.Graph.Query
 
 open Lean
 open LeanGraph.Types
@@ -95,29 +95,24 @@ public def IndexedSnapshot.moduleOf? (snap : IndexedSnapshot) (id : UInt32) : Op
 public def IndexedSnapshot.moduleIdxOf? (snap : IndexedSnapshot) (modName : Name) : Option UInt32 :=
   snap.modules.findIdx? (· == modName) |>.map Nat.toUInt32
 
-/-- Return the reverse dependency neighbor IDs (`dep → src`) for `id`. -/
-public def IndexedSnapshot.revNeighbors (snap : IndexedSnapshot) (id : UInt32) : Array UInt32 := Id.run do
+/-- Returns the CSR slice for `id`, or `#[]` if out of bounds or malformed. -/
+private def csrSlice (offsets targets : Array UInt32) (id : UInt32) : Array UInt32 :=
   let idx := id.toNat
-  if idx + 1 >= snap.revOffsets.size then return #[]
-  let lo := snap.revOffsets[idx]!.toNat
-  let hi := snap.revOffsets[idx + 1]!.toNat
-  if hi <= lo || hi > snap.revTargets.size then return #[]
-  let mut out : Array UInt32 := Array.emptyWithCapacity (hi - lo)
-  for i in [lo:hi] do
-    out := out.push snap.revTargets[i]!
-  return out
+  if h : idx + 1 < offsets.size then
+    let lo := offsets[idx].toNat
+    let hi := offsets[idx + 1].toNat
+    if hi <= lo || hi > targets.size then #[]
+    else targets.extract lo hi
+  else
+    #[]
+
+/-- Return the reverse dependency neighbor IDs (`dep → src`) for `id`. -/
+public def IndexedSnapshot.revNeighbors (snap : IndexedSnapshot) (id : UInt32) : Array UInt32 :=
+  csrSlice snap.revOffsets snap.revTargets id
 
 /-- Return the command-sibling neighbor IDs for `id`. -/
-public def IndexedSnapshot.sibNeighbors (snap : IndexedSnapshot) (id : UInt32) : Array UInt32 := Id.run do
-  let idx := id.toNat
-  if idx + 1 >= snap.sibOffsets.size then return #[]
-  let lo := snap.sibOffsets[idx]!.toNat
-  let hi := snap.sibOffsets[idx + 1]!.toNat
-  if hi <= lo || hi > snap.sibTargets.size then return #[]
-  let mut out : Array UInt32 := Array.emptyWithCapacity (hi - lo)
-  for i in [lo:hi] do
-    out := out.push snap.sibTargets[i]!
-  return out
+public def IndexedSnapshot.sibNeighbors (snap : IndexedSnapshot) (id : UInt32) : Array UInt32 :=
+  csrSlice snap.sibOffsets snap.sibTargets id
 
 /-- Return whether node `id` has the `flagGenerated` bit set. -/
 public def IndexedSnapshot.isGenerated (snap : IndexedSnapshot) (id : UInt32) : Bool :=
@@ -160,19 +155,20 @@ public def IndexedSnapshot.buildWith (env : Environment) (graph : UnifiedGraph)
   let importedCount := env.header.moduleNames.size
   let mut modules : Array Name := Array.emptyWithCapacity (importedCount + 1)
   let mut modToIdx : Std.HashMap Name UInt32 := Std.HashMap.emptyWithCapacity (importedCount + 1)
-  for i in [:importedCount] do
-    let mod := env.header.moduleNames[i]!
+  for h : i in 0...importedCount do
+    let mod := env.header.moduleNames[i]
     modules := modules.push mod
     modToIdx := modToIdx.insert mod i.toUInt32
 
   let mut moduleImports : Array (Array UInt32) := Array.emptyWithCapacity (importedCount + 1)
-  for i in [:importedCount] do
-    let data := env.header.moduleData[i]!
-    let mut imps : Array UInt32 := Array.emptyWithCapacity data.imports.size
-    for imp in data.imports do
-      if let some idx := modToIdx[imp.module]? then
-        if !imps.contains idx then
-          imps := imps.push idx
+  for i in 0...importedCount do
+    let mut imps : Array UInt32 := #[]
+    if let some data := env.header.moduleData[i]? then
+      imps := Array.emptyWithCapacity data.imports.size
+      for imp in data.imports do
+        if let some idx := modToIdx[imp.module]? then
+          if !imps.contains idx then
+            imps := imps.push idx
     moduleImports := moduleImports.push imps
 
   let mainMod := env.header.mainModule
@@ -195,8 +191,8 @@ public def IndexedSnapshot.buildWith (env : Environment) (graph : UnifiedGraph)
   let mut nodeFlags : Array UInt16 := Array.emptyWithCapacity n
   let mut nodeRange : Array (Option DeclRange) := Array.emptyWithCapacity n
 
-  for i in [:n] do
-    let name := names[i]!
+  for h : i in 0...n do
+    let name := names[i]
     nameToId := nameToId.insert name i.toUInt32
     let mIdx : UInt32 :=
       match graph.nodeModules.find? name <|> env.moduleOf? name with
@@ -212,9 +208,9 @@ public def IndexedSnapshot.buildWith (env : Environment) (graph : UnifiedGraph)
   -- 3. Reverse dependency CSR (from `revMap`)
   let mut revOffsets : Array UInt32 := Array.emptyWithCapacity (n + 1)
   let mut revTargets : Array UInt32 := #[]
-  for i in [:n] do
+  for h : i in 0...n do
     revOffsets := revOffsets.push revTargets.size.toUInt32
-    let name := names[i]!
+    let name := names[i]
     if let some users := revMap[name]? then
       for user in users do
         if let some uId := nameToId[user]? then
@@ -224,9 +220,9 @@ public def IndexedSnapshot.buildWith (env : Environment) (graph : UnifiedGraph)
   -- 4. Command siblings CSR (from `sibMap`, excluding self)
   let mut sibOffsets : Array UInt32 := Array.emptyWithCapacity (n + 1)
   let mut sibTargets : Array UInt32 := #[]
-  for i in [:n] do
+  for h : i in 0...n do
     sibOffsets := sibOffsets.push sibTargets.size.toUInt32
-    let name := names[i]!
+    let name := names[i]
     let selfId := i.toUInt32
     if let some group := sibMap[name]? then
       for sibling in group do
@@ -329,8 +325,8 @@ private def fnvU64 (h : UInt64) (v : UInt64) : UInt64 :=
 
 private def fnvBytes (h : UInt64) (bytes : ByteArray) : UInt64 := Id.run do
   let mut h := h
-  for i in [:bytes.size] do
-    h := fnvByte h (bytes.get! i)
+  for hIdx : i in 0...bytes.size do
+    h := fnvByte h bytes[i]
   return h
 
 /-- Standard 64-bit FNV-1a hash of `bytes` (offset basis `0xcbf29ce484222325`). -/
@@ -430,7 +426,9 @@ public def IndexedSnapshot.withOverlayEdges (snap : IndexedSnapshot)
     let some dId := snap.nameToId[dep]? | continue
     let some sId := snap.nameToId[src]? | continue
     if dId == sId || dId.toNat >= n || sId.toNat >= n then continue
-    extra := extra.insert dId ((extra[dId]?.getD #[]).push sId)
+    extra := extra.alter dId fun
+      | some xs => some (xs.push sId)
+      | none    => some #[sId]
   if extra.isEmpty then
     return snap
 
@@ -438,21 +436,21 @@ public def IndexedSnapshot.withOverlayEdges (snap : IndexedSnapshot)
   --    existing slice and against each other.
   let mut revOffsets : Array UInt32 := Array.emptyWithCapacity (n + 1)
   let mut revTargets : Array UInt32 := Array.emptyWithCapacity snap.revTargets.size
-  for i in [:n] do
+  for i in 0...n do
     revOffsets := revOffsets.push revTargets.size.toUInt32
     let (lo, hi) := snap.revBounds i
-    for j in [lo:hi] do
-      revTargets := revTargets.push snap.revTargets[j]!
+    let existing := snap.revTargets.extract lo hi
+    revTargets := revTargets ++ existing
     if let some adds := extra[i.toUInt32]? then
-      let mut seen : Std.HashSet UInt32 := {}
-      for j in [lo:hi] do
-        seen := seen.insert snap.revTargets[j]!
+      let mut seen : Std.HashSet UInt32 :=
+        existing.foldl (init := Std.HashSet.emptyWithCapacity existing.size) (·.insert ·)
       for t in adds do
-        if !seen.contains t then
-          seen := seen.insert t
+        let (has, seen') := seen.containsThenInsert t
+        seen := seen'
+        if !has then
           revTargets := revTargets.push t
   revOffsets := revOffsets.push revTargets.size.toUInt32
-  return { snap with revOffsets := revOffsets, revTargets := revTargets }
+  return { snap with revOffsets, revTargets }
 
 /-! ### Compact Versioned Binary Serialization (`LGSN` v1) -/
 
@@ -549,19 +547,19 @@ public def IndexedSnapshot.toBytes (snap : IndexedSnapshot) : ByteArray := Id.ru
 
   -- 3. Parent-indexed Name table
   buf := pushU32LE buf pool.entries.size.toUInt32
-  for i in [:pool.entries.size] do
-    match pool.entries[i]! with
+  for entry in pool.entries do
+    match entry with
     | .anonymous =>
       buf := buf.push 0
     | .str parent s =>
-      let pid := pool.map[parent]!
+      let pid := pool.map.getD parent 0
       let utf8 := s.toUTF8
       buf := buf.push 1
       buf := pushU32LE buf pid
       buf := pushU32LE buf utf8.size.toUInt32
       buf := buf ++ utf8
     | .num parent k =>
-      let pid := pool.map[parent]!
+      let pid := pool.map.getD parent 0
       buf := buf.push 2
       buf := pushU32LE buf pid
       buf := pushU64LE buf k.toUInt64
@@ -573,8 +571,8 @@ public def IndexedSnapshot.toBytes (snap : IndexedSnapshot) : ByteArray := Id.ru
 
   -- 5. Module DAG
   buf := pushU32LE buf m.toUInt32
-  for i in [:m] do
-    buf := pushU32LE buf modNameIds[i]!
+  for h : i in 0...modNameIds.size do
+    buf := pushU32LE buf modNameIds[i]
     let imps := snap.moduleImports.getD i #[]
     buf := pushU32LE buf imps.size.toUInt32
     for imp in imps do
@@ -582,8 +580,8 @@ public def IndexedSnapshot.toBytes (snap : IndexedSnapshot) : ByteArray := Id.ru
 
   -- 6. Node metadata
   buf := pushU32LE buf n.toUInt32
-  for i in [:n] do
-    buf := pushU32LE buf nodeNameIds[i]!
+  for h : i in 0...nodeNameIds.size do
+    buf := pushU32LE buf nodeNameIds[i]
     buf := pushU32LE buf (snap.nodeMod.getD i noModule)
     buf := pushU16LE buf (snap.nodeFlags.getD i 0)
     match snap.nodeRange.getD i none with
@@ -599,7 +597,7 @@ public def IndexedSnapshot.toBytes (snap : IndexedSnapshot) : ByteArray := Id.ru
   -- 7. Reverse edges CSR
   let revTargetCount := snap.revTargets.size.toUInt32
   buf := pushU32LE buf revTargetCount
-  for i in [:n + 1] do
+  for i in 0...(n + 1) do
     buf := pushU32LE buf (snap.revOffsets.getD i revTargetCount)
   for t in snap.revTargets do
     buf := pushU32LE buf t
@@ -607,7 +605,7 @@ public def IndexedSnapshot.toBytes (snap : IndexedSnapshot) : ByteArray := Id.ru
   -- 8. Command siblings CSR
   let sibTargetCount := snap.sibTargets.size.toUInt32
   buf := pushU32LE buf sibTargetCount
-  for i in [:n + 1] do
+  for i in 0...(n + 1) do
     buf := pushU32LE buf (snap.sibOffsets.getD i sibTargetCount)
   for t in snap.sibTargets do
     buf := pushU32LE buf t
@@ -634,40 +632,40 @@ private def checkRemaining (bytes : ByteArray) (pos minBytes : Nat) (label : Str
   else
     pure ()
 
-@[inline] private def u16At (bytes : ByteArray) (pos : Nat) : UInt16 :=
-  (bytes.get! pos).toUInt16 ||| ((bytes.get! (pos + 1)).toUInt16 <<< 8)
+@[inline] private def u16At (bytes : ByteArray) (pos : Nat) (h : pos + 2 ≤ bytes.size) : UInt16 :=
+  bytes[pos].toUInt16 ||| (bytes[pos + 1].toUInt16 <<< 8)
 
-@[inline] private def u32At (bytes : ByteArray) (pos : Nat) : UInt32 :=
-  (bytes.get! pos).toUInt32 |||
-  ((bytes.get! (pos + 1)).toUInt32 <<< 8) |||
-  ((bytes.get! (pos + 2)).toUInt32 <<< 16) |||
-  ((bytes.get! (pos + 3)).toUInt32 <<< 24)
+@[inline] private def u32At (bytes : ByteArray) (pos : Nat) (h : pos + 4 ≤ bytes.size) : UInt32 :=
+  bytes[pos].toUInt32 |||
+  (bytes[pos + 1].toUInt32 <<< 8) |||
+  (bytes[pos + 2].toUInt32 <<< 16) |||
+  (bytes[pos + 3].toUInt32 <<< 24)
 
-@[inline] private def u64At (bytes : ByteArray) (pos : Nat) : UInt64 :=
-  (bytes.get! pos).toUInt64 |||
-  ((bytes.get! (pos + 1)).toUInt64 <<< 8) |||
-  ((bytes.get! (pos + 2)).toUInt64 <<< 16) |||
-  ((bytes.get! (pos + 3)).toUInt64 <<< 24) |||
-  ((bytes.get! (pos + 4)).toUInt64 <<< 32) |||
-  ((bytes.get! (pos + 5)).toUInt64 <<< 40) |||
-  ((bytes.get! (pos + 6)).toUInt64 <<< 48) |||
-  ((bytes.get! (pos + 7)).toUInt64 <<< 56)
+@[inline] private def u64At (bytes : ByteArray) (pos : Nat) (h : pos + 8 ≤ bytes.size) : UInt64 :=
+  bytes[pos].toUInt64 |||
+  (bytes[pos + 1].toUInt64 <<< 8) |||
+  (bytes[pos + 2].toUInt64 <<< 16) |||
+  (bytes[pos + 3].toUInt64 <<< 24) |||
+  (bytes[pos + 4].toUInt64 <<< 32) |||
+  (bytes[pos + 5].toUInt64 <<< 40) |||
+  (bytes[pos + 6].toUInt64 <<< 48) |||
+  (bytes[pos + 7].toUInt64 <<< 56)
 
 /-- Bounds-checked `UInt8` read at `pos` (caller advances `pos` by 1). -/
 @[inline] private def readU8 (bytes : ByteArray) (pos : Nat) : Except String UInt8 :=
-  if pos + 1 > bytes.size then throw (eofError bytes pos 1) else pure (bytes.get! pos)
+  if h : pos < bytes.size then pure bytes[pos] else throw (eofError bytes pos 1)
 
 /-- Bounds-checked little-endian `UInt16` read at `pos` (caller advances `pos` by 2). -/
 @[inline] private def readU16LE (bytes : ByteArray) (pos : Nat) : Except String UInt16 :=
-  if pos + 2 > bytes.size then throw (eofError bytes pos 2) else pure (u16At bytes pos)
+  if h : pos + 2 ≤ bytes.size then pure (u16At bytes pos h) else throw (eofError bytes pos 2)
 
 /-- Bounds-checked little-endian `UInt32` read at `pos` (caller advances `pos` by 4). -/
 @[inline] private def readU32LE (bytes : ByteArray) (pos : Nat) : Except String UInt32 :=
-  if pos + 4 > bytes.size then throw (eofError bytes pos 4) else pure (u32At bytes pos)
+  if h : pos + 4 ≤ bytes.size then pure (u32At bytes pos h) else throw (eofError bytes pos 4)
 
 /-- Bounds-checked little-endian `UInt64` read at `pos` (caller advances `pos` by 8). -/
 @[inline] private def readU64LE (bytes : ByteArray) (pos : Nat) : Except String UInt64 :=
-  if pos + 8 > bytes.size then throw (eofError bytes pos 8) else pure (u64At bytes pos)
+  if h : pos + 8 ≤ bytes.size then pure (u64At bytes pos h) else throw (eofError bytes pos 8)
 
 /-- Bounds- and UTF-8-checked string read of `len` bytes at `pos` (caller advances by `len`). -/
 private def readUTF8 (bytes : ByteArray) (pos len : Nat) : Except String String :=
@@ -702,8 +700,8 @@ private def readCSR (bytes : ByteArray) (pos0 : Nat) (nodeCount : Nat) (label : 
   -- The bulk check above proves every offset/target read below is in bounds.
   let mut offsets : Array UInt32 := Array.emptyWithCapacity offsetCount
   let mut prev : UInt32 := 0
-  for i in [:offsetCount] do
-    let off := u32At bytes pos
+  for i in 0...offsetCount do
+    let off ← readU32LE bytes pos
     pos := pos + 4
     if i == 0 && off != 0 then
       throw s!"corrupt {label} CSR: initial offset must be 0, got {off}"
@@ -716,8 +714,8 @@ private def readCSR (bytes : ByteArray) (pos0 : Nat) (nodeCount : Nat) (label : 
   if prev.toNat != targetCount then
     throw s!"corrupt {label} CSR: final offset {prev} != target count {targetCount}"
   let mut targets : Array UInt32 := Array.emptyWithCapacity targetCount
-  for i in [:targetCount] do
-    let tgt := u32At bytes pos
+  for i in 0...targetCount do
+    let tgt ← readU32LE bytes pos
     pos := pos + 4
     if tgt.toNat >= nodeCount then
       throw s!"corrupt {label} CSR: target {tgt} at index {i} out of bounds (node count {nodeCount})"
@@ -752,7 +750,7 @@ public def IndexedSnapshot.fromBytes (bytes : ByteArray) : Except String Indexed
   pos := pos + 4
   checkRemaining bytes pos nameCount "name table"
   let mut nameTable : Array Name := Array.emptyWithCapacity nameCount
-  for i in [:nameCount] do
+  for i in 0...nameCount do
     let tag ← readU8 bytes pos
     pos := pos + 1
     match tag with
@@ -788,7 +786,7 @@ public def IndexedSnapshot.fromBytes (bytes : ByteArray) : Except String Indexed
   pos := pos + 4
   checkRemaining bytes pos (scopeCount * 4) "scopes"
   let mut scopes : Array Name := Array.emptyWithCapacity scopeCount
-  for _ in [:scopeCount] do
+  for _ in 0...scopeCount do
     let scope ← readNameId bytes pos nameTable "scopes"
     pos := pos + 4
     scopes := scopes.push scope
@@ -799,7 +797,7 @@ public def IndexedSnapshot.fromBytes (bytes : ByteArray) : Except String Indexed
   checkRemaining bytes pos (modCount * 8) "modules"
   let mut modules : Array Name := Array.emptyWithCapacity modCount
   let mut moduleImports : Array (Array UInt32) := Array.emptyWithCapacity modCount
-  for i in [:modCount] do
+  for i in 0...modCount do
     let modName ← readNameId bytes pos nameTable s!"module[{i}]"
     pos := pos + 4
     modules := modules.push modName
@@ -807,9 +805,8 @@ public def IndexedSnapshot.fromBytes (bytes : ByteArray) : Except String Indexed
     pos := pos + 4
     checkRemaining bytes pos (impCount * 4) s!"module[{i}] imports"
     let mut imps : Array UInt32 := Array.emptyWithCapacity impCount
-    for j in [:impCount] do
-      -- In bounds: `checkRemaining` above covered all `impCount * 4` bytes.
-      let impIdx := u32At bytes pos
+    for j in 0...impCount do
+      let impIdx ← readU32LE bytes pos
       pos := pos + 4
       if impIdx.toNat >= modCount then
         throw s!"out-of-bounds import index {impIdx} at module[{i}][{j}] (modCount {modCount})"
@@ -825,7 +822,7 @@ public def IndexedSnapshot.fromBytes (bytes : ByteArray) : Except String Indexed
   let mut nodeMod : Array UInt32 := Array.emptyWithCapacity nodeCount
   let mut nodeFlags : Array UInt16 := Array.emptyWithCapacity nodeCount
   let mut nodeRange : Array (Option DeclRange) := Array.emptyWithCapacity nodeCount
-  for i in [:nodeCount] do
+  for i in 0...nodeCount do
     let name ← readNameId bytes pos nameTable s!"node[{i}]"
     pos := pos + 4
     let modIdx ← readU32LE bytes pos
@@ -910,10 +907,11 @@ public def IndexedSnapshot.bfsReverseWithSiblings (snap : IndexedSnapshot)
   let mut frontier : Array UInt32 := #[]
   for s in seeds do
     let idx := s.toNat
-    if idx < n && !visited[idx]! then
-      visited := visited.set! idx true
-      result := result.push (s, 0, none)
-      frontier := frontier.push s
+    if h : idx < visited.size then
+      if !visited[idx] then
+        visited := visited.set idx true
+        result := result.push (s, 0, none)
+        frontier := frontier.push s
 
   let mut depth : Nat := 0
   while !frontier.isEmpty do
@@ -922,27 +920,33 @@ public def IndexedSnapshot.bfsReverseWithSiblings (snap : IndexedSnapshot)
     for u in frontier do
       let uIdx := u.toNat
       -- 1. Reverse dependency edges (isSiblingEdge := false)
-      if uIdx + 1 < snap.revOffsets.size then
-        let rLo := snap.revOffsets[uIdx]!.toNat
-        let rHi := min (snap.revOffsets[uIdx + 1]!.toNat) snap.revTargets.size
-        for i in [rLo:rHi] do
-          let v := snap.revTargets[i]!
+      if hOff : uIdx + 1 < snap.revOffsets.size then
+        let rLo := snap.revOffsets[uIdx].toNat
+        let rHi := min snap.revOffsets[uIdx + 1].toNat snap.revTargets.size
+        for hI : i in rLo...rHi do
+          have hTgt : i < snap.revTargets.size :=
+            Nat.lt_of_lt_of_le (Std.Rco.mem_iff.mp hI).2 (Nat.min_le_right _ _)
+          let v := snap.revTargets[i]
           let vIdx := v.toNat
-          if vIdx < n && !visited[vIdx]! then
-            visited := visited.set! vIdx true
-            result := result.push (v, nextDepth, some (u, false))
-            nextFrontier := nextFrontier.push v
+          if hV : vIdx < visited.size then
+            if !visited[vIdx] then
+              visited := visited.set vIdx true
+              result := result.push (v, nextDepth, some (u, false))
+              nextFrontier := nextFrontier.push v
       -- 2. Command-sibling edges (isSiblingEdge := true)
-      if uIdx + 1 < snap.sibOffsets.size then
-        let sLo := snap.sibOffsets[uIdx]!.toNat
-        let sHi := min (snap.sibOffsets[uIdx + 1]!.toNat) snap.sibTargets.size
-        for i in [sLo:sHi] do
-          let v := snap.sibTargets[i]!
+      if hOff : uIdx + 1 < snap.sibOffsets.size then
+        let sLo := snap.sibOffsets[uIdx].toNat
+        let sHi := min snap.sibOffsets[uIdx + 1].toNat snap.sibTargets.size
+        for hI : i in sLo...sHi do
+          have hTgt : i < snap.sibTargets.size :=
+            Nat.lt_of_lt_of_le (Std.Rco.mem_iff.mp hI).2 (Nat.min_le_right _ _)
+          let v := snap.sibTargets[i]
           let vIdx := v.toNat
-          if vIdx < n && !visited[vIdx]! then
-            visited := visited.set! vIdx true
-            result := result.push (v, nextDepth, some (u, true))
-            nextFrontier := nextFrontier.push v
+          if hV : vIdx < visited.size then
+            if !visited[vIdx] then
+              visited := visited.set vIdx true
+              result := result.push (v, nextDepth, some (u, true))
+              nextFrontier := nextFrontier.push v
     frontier := nextFrontier
     depth := nextDepth
   return result
@@ -956,20 +960,22 @@ public def IndexedSnapshot.affectedModules (snap : IndexedSnapshot)
   let m := snap.modules.size
   let mut affected : Array Bool := Array.replicate m false
   for idx in touchedMods do
-    if idx.toNat < m then
-      affected := affected.set! idx.toNat true
+    let i := idx.toNat
+    if h : i < affected.size then
+      affected := affected.set i true
   let mut result : Array Name := #[]
-  for i in [:m] do
-    let mut isAff := affected[i]!
+  for hMod : i in 0...m do
+    let mut isAff := affected.getD i false
     if !isAff then
       let imps := snap.moduleImports.getD i #[]
       for imp in imps do
-        if imp.toNat < m && affected[imp.toNat]! then
+        if affected.getD imp.toNat false then
           isAff := true
           break
     if isAff then
-      affected := affected.set! i true
-      let mod := snap.modules[i]!
+      if hA : i < affected.size then
+        affected := affected.set i true
+      let mod := snap.modules[i]
       if snap.isModuleInScope mod then
         result := result.push mod
   return result
@@ -1003,10 +1009,10 @@ private def resolveUserNameCore (snap : IndexedSnapshot) (user : Name)
   let modIdx? : Option UInt32 := mod?.bind snap.moduleIdxOf?
   let mut inMod : Array UInt32 := #[]
   let mut other : Array UInt32 := #[]
-  for i in [:snap.names.size] do
+  for h : i in 0...snap.names.size do
     let flags := snap.nodeFlags.getD i 0
     if (flags &&& flagPrivate) != 0 then
-      let n := snap.names[i]!
+      let n := snap.names[i]
       if privateToUserName n == user then
         let id := i.toUInt32
         match modIdx? with

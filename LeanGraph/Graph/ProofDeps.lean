@@ -7,11 +7,9 @@ module
 
 public import Lean.Environment
 public import Lean.CoreM
-public import LeanGraph.Graph.FilterCommon
-import Lean.Data.NameMap.Basic
-import Lean.Meta.Match.MatcherInfo
+import LeanGraph.Graph.FilterCommon
 
-open Lean Meta
+open Lean
 
 /-!
 # Proof Dependency Graph (Logic Mode)
@@ -67,9 +65,11 @@ public def valueDeps (env : Environment) (name : Name) (info : ConstantInfo) : A
     if irredDeps.isEmpty then
       direct
     else
-      let seen : NameSet := direct.foldl (·.insert ·) {}
+      let seen : Std.HashSet Name :=
+        direct.foldl (init := Std.HashSet.emptyWithCapacity direct.size) (·.insert ·)
       (irredDeps.foldl (init := (direct, seen)) fun (acc, s) d =>
-        if s.contains d then (acc, s) else (acc.push d, s.insert d)).1
+        let (has, s') := s.containsThenInsert d
+        if has then (acc, s') else (acc.push d, s')).1
   | _ => match info.value? with
     | some v => v.getUsedConstants
     | none => #[]
@@ -83,32 +83,32 @@ public def valueDepsComplete (env : Environment) (name : Name) (info : ConstantI
   match info with
   | .inductInfo val => Id.run do
     let mut out : Array Name := #[]
-    let mut seen : NameSet := {}
+    let mut seen : Std.HashSet Name := {}
     for c in val.ctors do
-      if !seen.contains c then
+      let (has, seen') := seen.containsThenInsert c
+      seen := seen'
+      if !has then
         out := out.push c
-        seen := seen.insert c
     for m in val.all do
-      if m != name && !seen.contains m then
-        out := out.push m
-        seen := seen.insert m
+      if m != name then
+        let (has, seen') := seen.containsThenInsert m
+        seen := seen'
+        if !has then
+          out := out.push m
     return out
   | .recInfo val => Id.run do
     let mut out : Array Name := #[]
-    let mut seen : NameSet := {}
+    let mut seen : Std.HashSet Name := {}
     for rule in val.rules do
       for c in rule.rhs.getUsedConstants do
-        if !seen.contains c then
+        let (has, seen') := seen.containsThenInsert c
+        seen := seen'
+        if !has then
           out := out.push c
-          seen := seen.insert c
     return out
   | _ => valueDeps env name info
 
-private def applyTransitiveClosureChunked (env : Environment) (deps : Array Name)
-    (includeAll : Bool := false) : CoreM (Array Name) :=
-  applyTransitiveClosureForProofDeps env deps includeAll
-
--- Stream proof-deps graph directly to file handle
+/-- Streams the filtered proof-dependency graph directly to `handle` in Graphviz DOT format. -/
 public def proofDepsGraphStreaming (env : Environment)
     (handle : IO.FS.Handle)
     (includeAll : Bool := false) : CoreM Unit := do
@@ -138,7 +138,7 @@ public def proofDepsGraphStreaming (env : Environment)
           handle.putStrLn s!"  \"{dep}\" -> \"{name}\";"
           edgeCount := edgeCount + 1
         if edgeCount % 1000 == 0 then
-          _ ← handle.flush
+          handle.flush
         return (processedCount, skippedCount, edgeCount, isolatedNodes)
 
   IO.eprintln s!"Completed: {processedCount} constants iterated, {skippedCount} skipped, {edgeCount} edges, {isolatedNodes} isolated nodes"

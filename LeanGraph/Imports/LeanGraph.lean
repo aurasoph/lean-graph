@@ -20,28 +20,33 @@ forming the basis for module-level dependency analysis.
 
 namespace Lean.Environment
 
-/--
-Find the imports of a given module.
--/
+/-- Returns the direct imports of module `n` in `env` (excluding `Init` for imported modules). -/
 public def importsOf (env : Environment) (n : Name) : Array Name :=
-  if n = env.header.mainModule then
+  if n == env.header.mainModule then
     env.header.imports.map Import.module
   else match env.getModuleIdx? n with
-    | .some idx => env.header.moduleData[idx.toNat]!.imports.map Import.module |>.filter (· != `Init)
-    | .none => #[]
+    | some idx =>
+      match env.header.moduleData[idx.toNat]? with
+      | some data => (data.imports.map Import.module).filter (· != `Init)
+      | none      => #[]
+    | none => #[]
 
-/--
-Construct the import graph of the current file.
--/
-public partial def importGraph (env : Environment) : NameMap (Array Name) :=
+/-- Constructs the transitive import graph reachable from `env.header.mainModule`. -/
+public def importGraph (env : Environment) : NameMap (Array Name) := Id.run do
   let main := env.header.mainModule
-  let imports := env.header.imports.map Import.module
-  imports.foldl (fun m i => process env i m) (({} : NameMap _).insert main imports)
-    |>.erase Name.anonymous
-where
-  process (env) (i) (m) : NameMap (Array Name) :=
-    if m.contains i then
-      m
-    else
-      let imports := env.importsOf i
-      imports.foldr (fun i m => process env i m) (m.insert i imports)
+  let mainImports := env.header.imports.map Import.module
+  let mut graph : NameMap (Array Name) :=
+    if main.isAnonymous then {} else ({} : NameMap _).insert main mainImports
+  let mut stack : Array Name := mainImports
+  while !stack.isEmpty do
+    let some mod := stack.back? | break
+    stack := stack.pop
+    if mod.isAnonymous || graph.contains mod then continue
+    let imps := env.importsOf mod
+    graph := graph.insert mod imps
+    for imp in imps do
+      if !imp.isAnonymous && !graph.contains imp then
+        stack := stack.push imp
+  return graph
+
+end Lean.Environment

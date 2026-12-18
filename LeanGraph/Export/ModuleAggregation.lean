@@ -5,197 +5,217 @@ Authors: Evan Wang
 -/
 module
 
-public import LeanGraph.Graph.Unified
 public import LeanGraph.Types
 import Lean.Data.NameMap.Basic
+
 open Lean
-open LeanGraph.Unified
 open LeanGraph.Types
 
 /-!
 # Module-Level Graph Aggregation
 
-Aggregate declaration-level dependencies to module level.
-Answers architectural questions: "Which modules depend on which modules?"
-
-Each node in the aggregated graph represents a module (file), and edges represent
-dependencies between modules based on declaration-level dependencies.
-
-This provides a simpler view of the codebase structure, useful for:
-- Understanding file-level dependencies
-- Identifying bottleneck modules
-- Planning refactoring strategies
-- Visualizing architectural boundaries
+Aggregates declaration-level dependencies in a `UnifiedGraph` up to the module
+(file) level, computing inter-module edge weights, module cohesion (fraction of
+intra-module edges), and median import utilization (fraction of a target module's
+declarations referenced by the importing module).
 -/
 
 namespace LeanGraph.Unified.Aggregation
 
-/-- Module dependency graph: map from module to set of modules it depends on -/
+/-- Module-level dependency graph aggregated from a `UnifiedGraph`. -/
 public structure ModuleGraph where
+  /-- Set of all modules present in the graph. -/
   nodes : Std.HashSet Name
+  /-- Inter-module dependency edges (`srcMod ↦ {tgtMod}`). -/
   edges : NameMap (Std.HashSet Name)
+  /-- Number of declaration-level edges between each pair of modules (`srcMod ↦ tgtMod ↦ count`). -/
   edgeCounts : NameMap (NameMap Nat)
-  totalOutEdges : NameMap Nat  -- outgoing decl-edges per module (includes intra)
-  intraEdges : NameMap Nat     -- intra-module decl-edges per module
+  /-- Total outgoing declaration-level edges per module (including intra-module edges). -/
+  totalOutEdges : NameMap Nat
+  /-- Intra-module declaration-level edges per module. -/
+  intraEdges : NameMap Nat
+  /-- Number of declarations per module. -/
   declCounts : NameMap Nat
-  utilization : NameMap (NameMap (Std.HashSet Name))  -- srcMod → tgtMod → referencing decls
+  /-- Target declarations referenced by each importing module (`srcMod ↦ tgtMod ↦ {tgtDecl}`). -/
+  utilization : NameMap (NameMap (Std.HashSet Name))
+  deriving Inhabited
 
-/-- Build module-level graph by aggregating declaration dependencies -/
-public def buildModuleGraph (g : UnifiedGraph) : ModuleGraph :=
-  let nodes : Std.HashSet Name :=
-    g.nodeModules.foldl (fun acc _ modName => acc.insert modName) {}
+/-- Builds a `ModuleGraph` by folding directly over all six edge layers of `g`. -/
+public def buildModuleGraph (g : UnifiedGraph) : ModuleGraph := Id.run do
+  let mut nodes : Std.HashSet Name := {}
+  let mut declCountsMap : Std.HashMap Name Nat := {}
+  for (_, modName) in g.nodeModules do
+    nodes := nodes.insert modName
+    declCountsMap := declCountsMap.alter modName fun c? => some (c?.getD 0 + 1)
+
+  let mut edgesMap : Std.HashMap Name (Std.HashSet Name) := {}
+  let mut countsMap : Std.HashMap Name (Std.HashMap Name Nat) := {}
+  let mut totalMap : Std.HashMap Name Nat := {}
+  let mut intraMap : Std.HashMap Name Nat := {}
+  let mut utilMap : Std.HashMap Name (Std.HashMap Name (Std.HashSet Name)) := {}
+
+  let recordEdge := fun (srcDecl tgtDecl : Name)
+      (edgesMap : Std.HashMap Name (Std.HashSet Name))
+      (countsMap : Std.HashMap Name (Std.HashMap Name Nat))
+      (totalMap : Std.HashMap Name Nat)
+      (intraMap : Std.HashMap Name Nat)
+      (utilMap : Std.HashMap Name (Std.HashMap Name (Std.HashSet Name))) =>
+    let srcMod := g.nodeModules.find? srcDecl |>.getD .anonymous
+    let tgtMod := g.nodeModules.find? tgtDecl |>.getD .anonymous
+    if srcMod.isAnonymous || tgtMod.isAnonymous then
+      (edgesMap, countsMap, totalMap, intraMap, utilMap)
+    else
+      let totalMap := totalMap.alter srcMod fun c? => some (c?.getD 0 + 1)
+      if srcMod == tgtMod then
+        let intraMap := intraMap.alter srcMod fun c? => some (c?.getD 0 + 1)
+        (edgesMap, countsMap, totalMap, intraMap, utilMap)
+      else
+        let edgesMap := edgesMap.alter srcMod fun
+          | some s => some (s.insert tgtMod)
+          | none   => some (({} : Std.HashSet Name).insert tgtMod)
+        let countsMap := countsMap.alter srcMod fun
+          | some m => some (m.alter tgtMod fun c? => some (c?.getD 0 + 1))
+          | none   => some (({} : Std.HashMap Name Nat).insert tgtMod 1)
+        -- Track distinct `tgtDecl`s of `tgtMod` referenced by `srcMod`, so utilization
+        -- `|referenced tgtDecls| / |declCounts[tgtMod]|` lies in `[0, 1]`.
+        let utilMap := utilMap.alter srcMod fun
+          | some m =>
+            some (m.alter tgtMod fun
+              | some s => some (s.insert tgtDecl)
+              | none   => some (({} : Std.HashSet Name).insert tgtDecl))
+          | none =>
+            let s : Std.HashSet Name := ({} : Std.HashSet Name).insert tgtDecl
+            some (({} : Std.HashMap Name (Std.HashSet Name)).insert tgtMod s)
+        (edgesMap, countsMap, totalMap, intraMap, utilMap)
+
+  for layer in #[g.extendsEdges, g.fieldEdges, g.proofEdges, g.defEdges, g.docRefEdges] do
+    for (srcDecl, targets) in layer do
+      for tgtDecl in targets do
+        (edgesMap, countsMap, totalMap, intraMap, utilMap) :=
+          recordEdge srcDecl tgtDecl edgesMap countsMap totalMap intraMap utilMap
+
+  for (srcDecl, targets) in g.signatureEdges do
+    for (tgtDecl, _) in targets do
+      (edgesMap, countsMap, totalMap, intraMap, utilMap) :=
+        recordEdge srcDecl tgtDecl edgesMap countsMap totalMap intraMap utilMap
 
   let declCounts : NameMap Nat :=
-    g.nodeModules.foldl (fun acc _ modName =>
-      acc.insert modName ((acc.find? modName |>.getD 0) + 1)) {}
+    declCountsMap.fold (init := {}) fun acc k v => acc.insert k v
+  let edges : NameMap (Std.HashSet Name) :=
+    edgesMap.fold (init := {}) fun acc k v => acc.insert k v
+  let edgeCounts : NameMap (NameMap Nat) :=
+    countsMap.fold (init := {}) fun acc k inner =>
+      acc.insert k (inner.fold (init := {}) fun a tk tv => a.insert tk tv)
+  let totalOutEdges : NameMap Nat :=
+    totalMap.fold (init := {}) fun acc k v => acc.insert k v
+  let intraEdges : NameMap Nat :=
+    intraMap.fold (init := {}) fun acc k v => acc.insert k v
+  let utilization : NameMap (NameMap (Std.HashSet Name)) :=
+    utilMap.fold (init := {}) fun acc k inner =>
+      acc.insert k (inner.fold (init := {}) fun a tk tv => a.insert tk tv)
 
-  let allEdges : List (Name × Name) :=
-    (g.extendsEdges.toList.flatMap fun (src, targets) =>
-      targets.toList.map fun tgt => (src, tgt)) ++
-    (g.fieldEdges.toList.flatMap fun (src, targets) =>
-      targets.toList.map fun tgt => (src, tgt)) ++
-    (g.signatureEdges.toList.flatMap fun (src, targets) =>
-      targets.toList.map fun (tgt, _) => (src, tgt)) ++
-    (g.proofEdges.toList.flatMap fun (src, targets) =>
-      targets.toList.map fun tgt => (src, tgt)) ++
-    (g.defEdges.toList.flatMap fun (src, targets) =>
-      targets.toList.map fun tgt => (src, tgt)) ++
-    (g.docRefEdges.toList.flatMap fun (src, targets) =>
-      targets.toList.map fun tgt => (src, tgt))
+  return { nodes, edges, edgeCounts, totalOutEdges, intraEdges, declCounts, utilization }
 
-  let init : NameMap (Std.HashSet Name) × NameMap (NameMap Nat) ×
-             NameMap Nat × NameMap Nat × NameMap (NameMap (Std.HashSet Name)) :=
-    ({}, {}, {}, {}, {})
-
-  let (edges, edgeCounts, totalOutEdges, intraEdges, utilization) :=
-    allEdges.foldl (fun acc (srcDecl, tgtDecl) =>
-      let (edgeAcc, countAcc, totalAcc, intraAcc, utilAcc) := acc
-      let srcMod := g.nodeModules.find? srcDecl |>.getD Name.anonymous
-      let tgtMod := g.nodeModules.find? tgtDecl |>.getD Name.anonymous
-      if srcMod == Name.anonymous || tgtMod == Name.anonymous then acc
-      else
-        let totalAcc' := totalAcc.insert srcMod ((totalAcc.find? srcMod |>.getD 0) + 1)
-        if srcMod == tgtMod then
-          let intraAcc' := intraAcc.insert srcMod ((intraAcc.find? srcMod |>.getD 0) + 1)
-          (edgeAcc, countAcc, totalAcc', intraAcc', utilAcc)
-        else
-          let currentDeps := edgeAcc.find? srcMod |>.getD {}
-          let edgeAcc' := edgeAcc.insert srcMod (currentDeps.insert tgtMod)
-          let currentCounts := countAcc.find? srcMod |>.getD {}
-          let count := currentCounts.find? tgtMod |>.getD 0
-          let countAcc' := countAcc.insert srcMod (currentCounts.insert tgtMod (count + 1))
-          let srcModUtil := utilAcc.find? srcMod |>.getD {}
-          let tgtSet := srcModUtil.find? tgtMod |>.getD {}
-          let utilAcc' := utilAcc.insert srcMod (srcModUtil.insert tgtMod (tgtSet.insert srcDecl))
-          (edgeAcc', countAcc', totalAcc', intraAcc, utilAcc')
-    ) init
-
-  { nodes, edges, edgeCounts, totalOutEdges, intraEdges, declCounts, utilization }
-
-/-- Compute median of a list of floats (returns 0.0 for empty list) -/
-private def median (xs : List Float) : Float :=
-  if xs.isEmpty then 0.0
-  else
-    let sorted := xs.mergeSort (· < ·)
-    let n := sorted.length
+/-- Computes the median of `xs` (returns `0.0` when empty). -/
+private def median (xs : Array Float) : Float :=
+  let sorted := xs.qsort (· < ·)
+  let n := sorted.size
+  if h : n > 0 then
     if n % 2 == 1 then
-      sorted[n / 2]!
+      have hMid : n / 2 < sorted.size := Nat.div_lt_self h (by decide)
+      sorted[n / 2]
     else
-      (sorted[n / 2 - 1]! + sorted[n / 2]!) / 2.0
+      have hMid : n / 2 < sorted.size := Nat.div_lt_self h (by decide)
+      have hPrev : n / 2 - 1 < sorted.size := Nat.lt_of_le_of_lt (Nat.sub_le _ _) hMid
+      (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
+  else
+    0.0
 
-private def moduleCohesion (mg : ModuleGraph) (modName : Name) : Float :=
+/-- Returns the intra-module edge fraction for `modName` (`0.0` if it has no outgoing edges). -/
+public def moduleCohesion (mg : ModuleGraph) (modName : Name) : Float :=
   let total := mg.totalOutEdges.find? modName |>.getD 0
   if total == 0 then 0.0
   else
     let intra := mg.intraEdges.find? modName |>.getD 0
     Float.ofNat intra / Float.ofNat total
 
-private def moduleImportUtilizationMedian (mg : ModuleGraph) (modName : Name) : Float :=
+/--
+Returns the median import utilization of `modName`: across all modules `tgtMod`
+that `modName` references, the median of `|referenced decls in tgtMod| / |decls in tgtMod|`.
+-/
+public def moduleImportUtilizationMedian (mg : ModuleGraph) (modName : Name) : Float :=
   let srcUtil := mg.utilization.find? modName |>.getD {}
-  let ratios : List Float := srcUtil.toList.filterMap fun (tgtMod, srcDecls) =>
+  let ratios : Array Float := srcUtil.foldl (init := #[]) fun acc tgtMod tgtDecls =>
     let tgtTotal := mg.declCounts.find? tgtMod |>.getD 0
-    if tgtTotal == 0 then none
-    else some (Float.ofNat srcDecls.toList.length / Float.ofNat tgtTotal)
+    if tgtTotal == 0 then acc
+    else acc.push (Float.ofNat tgtDecls.size / Float.ofNat tgtTotal)
   median ratios
 
-/-- Write module-level aggregated graph to CSV format -/
+private def stripCsvExt (fp : System.FilePath) : String :=
+  let s := fp.toString
+  if s.endsWith ".csv" then (s.dropEnd 4).toString else s
+
+private def csvEscape (s : String) : String :=
+  ((s.replace "\n" " ").replace "\r" " ").replace "\"" "\"\""
+
+private def dotEscape (s : String) : String :=
+  (s.replace "\\" "\\\\").replace "\"" "\\\""
+
+/-- Writes `mg` to `<base>_nodes.csv` and `<base>_edges.csv`. -/
 public def writeModuleGraphToCSV (mg : ModuleGraph) (filePath : System.FilePath) : IO Unit := do
   IO.eprintln s!"[Module Aggregation] Writing module graph to {filePath}"
 
-  let fpStr := filePath.toString
-  let nodesPath : String := if fpStr.endsWith ".csv"
-                            then (fpStr.dropEnd 4).toString ++ "_nodes.csv"
-                            else fpStr ++ "_nodes.csv"
+  let base := stripCsvExt filePath
+  let nodesPath : System.FilePath := ⟨base ++ "_nodes.csv"⟩
+  let edgesPath : System.FilePath := ⟨base ++ "_edges.csv"⟩
 
-  let nodesHandle ← IO.FS.Handle.mk nodesPath IO.FS.Mode.write
-  nodesHandle.putStrLn "module,cohesion,import_utilization_median"
-  let nodeList : List Name := mg.nodes.toList
-  for modName in nodeList do
-    let cohesion := moduleCohesion mg modName
-    let utilMed := moduleImportUtilizationMedian mg modName
-    nodesHandle.putStrLn s!"\"{modName}\",{cohesion},{utilMed}"
-  _ ← nodesHandle.flush
+  IO.FS.withFile nodesPath .write fun nodesHandle => do
+    nodesHandle.putStrLn "module,cohesion,import_utilization_median"
+    for modName in mg.nodes do
+      let cohesion := moduleCohesion mg modName
+      let utilMed := moduleImportUtilizationMedian mg modName
+      nodesHandle.putStrLn s!"\"{csvEscape modName.toString}\",{cohesion},{utilMed}"
+    nodesHandle.flush
 
-  -- Write edges CSV
-  let edgesPath := if filePath.toString.endsWith ".csv"
-                   then ((filePath.toString.take (filePath.toString.length - 4)).toString ++ "_edges.csv" : String)
-                   else (filePath.toString ++ "_edges.csv" : String)
+  IO.FS.withFile edgesPath .write fun edgesHandle => do
+    edgesHandle.putStrLn "source,target,weight"
+    for (sourceModule, targetModules) in mg.edges do
+      let srcEsc := csvEscape sourceModule.toString
+      let counts := mg.edgeCounts.find? sourceModule |>.getD {}
+      for targetModule in targetModules do
+        let weight := counts.find? targetModule |>.getD 0
+        edgesHandle.putStrLn s!"\"{srcEsc}\",\"{csvEscape targetModule.toString}\",{weight}"
+    edgesHandle.flush
 
-  let edgesHandle ← IO.FS.Handle.mk edgesPath IO.FS.Mode.write
-  edgesHandle.putStrLn "source,target,weight"
-  let edgesList : List (Name × Std.HashSet Name) := mg.edges.toList
-  for (sourceModule, targetModules) in edgesList do
-    let targetModulesList : List Name := targetModules.toList
-    for targetModule in targetModulesList do
-      let weight : Nat :=
-        match mg.edgeCounts.find? sourceModule with
-        | some counts =>
-          match counts.find? targetModule with
-          | some w => w
-          | none => 0
-        | none => 0
-      edgesHandle.putStrLn s!"\"{sourceModule}\",\"{targetModule}\",{weight}"
-  _ ← edgesHandle.flush
-
-  -- Statistics
-  let totalEdges := mg.edges.foldl (fun acc _ targets => acc + targets.toList.length) 0
-  IO.eprintln s!"[Module Aggregation] Wrote {mg.nodes.toList.length} modules and {totalEdges} inter-module edges"
+  let totalEdges := mg.edges.foldl (init := 0) fun acc _ targets => acc + targets.size
+  IO.eprintln s!"[Module Aggregation] Wrote {mg.nodes.size} modules and {totalEdges} inter-module edges"
   IO.eprintln s!"[Module Aggregation] Nodes file: {nodesPath}"
   IO.eprintln s!"[Module Aggregation] Edges file: {edgesPath}"
 
-/-- Write module-level aggregated graph to DOT format -/
+/-- Writes `mg` to `filePath` in Graphviz DOT format with edge weight labels. -/
 public def writeModuleGraphToDot (mg : ModuleGraph) (filePath : System.FilePath) : IO Unit := do
   IO.eprintln s!"[Module Aggregation] Writing module graph to {filePath}"
 
-  let handle ← IO.FS.Handle.mk filePath IO.FS.Mode.write
+  IO.FS.withFile filePath .write fun handle => do
+    handle.putStrLn "digraph module_graph {"
+    handle.putStrLn "  rankdir=LR;"
+    handle.putStrLn "  node [shape=box, style=rounded];"
 
-  handle.putStrLn "digraph module_graph {"
-  handle.putStrLn "  rankdir=LR;"
-  handle.putStrLn "  node [shape=box, style=rounded];"
+    for modName in mg.nodes do
+      handle.putStrLn s!"  \"{dotEscape modName.toString}\";"
 
-  -- Write nodes
-  let nodeList : List Name := mg.nodes.toList
-  for module in nodeList do
-    handle.putStrLn s!"  \"{module}\";"
+    for (sourceModule, targetModules) in mg.edges do
+      let srcEsc := dotEscape sourceModule.toString
+      let counts := mg.edgeCounts.find? sourceModule |>.getD {}
+      for targetModule in targetModules do
+        let weight := counts.find? targetModule |>.getD 0
+        handle.putStrLn
+          s!"  \"{srcEsc}\" -> \"{dotEscape targetModule.toString}\" [label=\"{weight}\"];"
 
-  -- Write edges with weight labels
-  let edgesList : List (Name × Std.HashSet Name) := mg.edges.toList
-  for (sourceModule, targetModules) in edgesList do
-    let targetModulesList : List Name := targetModules.toList
-    for targetModule in targetModulesList do
-      let weight : Nat :=
-        match mg.edgeCounts.find? sourceModule with
-        | some counts =>
-          match counts.find? targetModule with
-          | some w => w
-          | none => 0
-        | none => 0
-      handle.putStrLn s!"  \"{sourceModule}\" -> \"{targetModule}\" [label=\"{weight}\"];"
+    handle.putStrLn "}"
+    handle.flush
 
-  handle.putStrLn "}"
-  _ ← handle.flush
-
-  let totalEdges := mg.edges.foldl (fun acc _ targets => acc + targets.toList.length) 0
-  IO.eprintln s!"[Module Aggregation] Wrote {mg.nodes.toList.length} modules and {totalEdges} inter-module edges"
+  let totalEdges := mg.edges.foldl (init := 0) fun acc _ targets => acc + targets.size
+  IO.eprintln s!"[Module Aggregation] Wrote {mg.nodes.size} modules and {totalEdges} inter-module edges"
 
 end LeanGraph.Unified.Aggregation

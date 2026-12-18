@@ -45,4 +45,4 @@ open Lean
 
 -- deprecated 2026-02-01
 #eval do
-  logWarning "`LeanGraph.Imports` is deprecated! use a subset of`import LeanGraph` instead."
+  logWarning "`LeanGraph.Imports` is deprecated; import `LeanGraph` or specific submodules instead."

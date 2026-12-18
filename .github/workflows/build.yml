@@ -23,9 +23,9 @@ jobs:
         with:
           build: false
       - name: Build libraries and executables
-        run: lake build LeanGraph LeanGraphTest graph export_statements test
+        run: lake build LeanGraph LeanGraphTest graph unused_transitive_imports export_statements test
       - name: Run test suite
-        run: lake exe test
+        run: lake test
       - name: Verify `lake exe graph` works
         run: |
           lake exe graph --to LeanGraph

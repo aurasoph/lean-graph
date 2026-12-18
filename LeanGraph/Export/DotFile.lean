@@ -19,18 +19,13 @@ Provides streaming write functionality to handle large graphs (1M+ edges) effici
 without building the entire output in memory.
 -/
 
-/--
-Helper which only returns `true` if the `module` is provided and the name `n` lies
-inside it.
- -/
-private def isInModule (module : Option Name) (n : Name) := match module with
-  | some m => m.isPrefixOf n
-  | none => false
+/-- Escapes backslashes and double quotes for a Graphviz DOT quoted string. -/
+private def dotEscape (s : String) : String :=
+  (s.replace "\\" "\\\\").replace "\"" "\\\""
 
 /--
-Write an import graph directly to a file handle in ".dot" format.
-This streaming version avoids building the entire string in memory,
-which is important for large graphs (1M+ edges).
+Writes an import graph directly to `handle` in Graphviz `.dot` format.
+Streams output in ~10 MB chunks to avoid holding the entire serialized graph in memory.
 -/
 public def writeDotGraph
     (handle : IO.FS.Handle)
@@ -41,48 +36,32 @@ public def writeDotGraph
     (_withSorry : NameSet := ∅)
     (_directDeps : NameSet := ∅)
     (_from_ _to : NameSet := ∅) : IO Unit := do
-  let opening := s!"digraph \"{header}\" " ++ "{"
-  handle.putStrLn opening
-  
-  -- Build all content in a single large buffer, then write in one go
-  -- This is more efficient than thousands of small putStr calls
-  let mut buffer : String := ""
-  let mut lineCount := 0
-  let mut partCount := 0
-  
-  for (n, is) in graph do
-    let nodeLine := s!"  \"{n}\";\n"
-    buffer := buffer ++ nodeLine
+  handle.putStrLn (s!"digraph \"{dotEscape header}\" " ++ "{")
 
-    -- Then add edges
-    for i in is do
-      let edgeLine := s!"  \"{i}\" -> \"{n}\";\n"
-      buffer := buffer ++ edgeLine
-    
-    lineCount := lineCount + is.size + 1
-    
-    -- Write buffer when it reaches ~10MB to prevent unbounded memory growth
-    if buffer.length > 10_000_000 then
+  let mut buffer : String := ""
+  for (n, deps) in graph do
+    let nEsc := dotEscape n.toString
+    buffer := buffer ++ s!"  \"{nEsc}\";\n"
+    for dep in deps do
+      buffer := buffer ++ s!"  \"{dotEscape dep.toString}\" -> \"{nEsc}\";\n"
+
+    -- Flush in ~10 MB chunks using O(1) `utf8ByteSize` (never O(n) `String.length`).
+    if buffer.utf8ByteSize > 10_000_000 then
       handle.putStr buffer
-      partCount := partCount + 1
-      if partCount % 5 == 0 then
-        IO.eprintln s!"[DEBUG-WRITE] Wrote {partCount} parts ({partCount * 10}MB+ so far)"
-      _ ← handle.flush
+      handle.flush
       buffer := ""
-  
-  -- Write any remaining buffered content
-  if buffer.length > 0 then
+
+  if !buffer.isEmpty then
     handle.putStr buffer
-    _ ← handle.flush
-  
+    handle.flush
+
   handle.putStrLn "}"
-  _ ← handle.flush
+  handle.flush
 
 /--
-Write an import graph, represented as a `NameMap (Array Name)` to the ".dot" graph format.
+Serializes `graph` to a Graphviz `.dot` string.
 
-Note: For very large graphs (1M+ edges), consider using `writeDotGraph` instead
-to stream directly to a file and avoid memory issues.
+For very large graphs (1M+ edges), prefer `writeDotGraph` to stream directly to a file handle.
 -/
 public def asDotGraph
     (graph : NameMap (Array Name))
@@ -91,13 +70,12 @@ public def asDotGraph
     (_markedPackage : Option Name := none)
     (_withSorry : NameSet := ∅)
     (_directDeps : NameSet := ∅)
-    (_from_ _to : NameSet := ∅):
-    String := Id.run do
-  let mut lines := #[s!"digraph \"{header}\" " ++ "{"]
-  for (n, is) in graph do
-    lines := lines.push s!"  \"{n}\";"
-    -- Then add edges
-    for i in is do
-      lines := lines.push s!"  \"{i}\" -> \"{n}\";"
+    (_from_ _to : NameSet := ∅) : String := Id.run do
+  let mut lines : Array String := #[s!"digraph \"{dotEscape header}\" " ++ "{"]
+  for (n, deps) in graph do
+    let nEsc := dotEscape n.toString
+    lines := lines.push s!"  \"{nEsc}\";"
+    for dep in deps do
+      lines := lines.push s!"  \"{dotEscape dep.toString}\" -> \"{nEsc}\";"
   lines := lines.push "}"
   return "\n".intercalate lines.toList

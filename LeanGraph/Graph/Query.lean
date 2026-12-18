@@ -7,8 +7,8 @@ module
 
 public import Lean.Environment
 public import LeanGraph.Types
-public import LeanGraph.Lean.Environment
 public import LeanGraph.Graph.Origin
+import LeanGraph.Lean.Environment
 
 open Lean
 open LeanGraph.Types
@@ -85,7 +85,9 @@ public def commandSiblings (env : Environment) (origins : Std.HashMap Name DeclO
     let some origin := origins[name]? | continue
     let some range := origin.range? | continue
     let some mod := env.moduleOf? name | continue
-    byModule := byModule.insert mod ((byModule[mod]?.getD #[]).push (name, range))
+    byModule := byModule.alter mod fun
+      | some rows => some (rows.push (name, range))
+      | none      => some #[(name, range)]
   return groupModuleRanges byModule
 
 /--
@@ -96,10 +98,17 @@ public def commandSiblingsFromEnv (env : Environment) (names : Array Name) :
     Std.HashMap Name (Array Name) := Id.run do
   let mut byModule : Std.HashMap Name (Array (Name × DeclRange)) := {}
   for name in names do
-    let some r := findDeclRangesCore? env name | continue
+    let r? :=
+      if isKernelAuxDecl env name then
+        findDeclRangesCore? env name.getPrefix <|> findDeclRangesCore? env name
+      else
+        findDeclRangesCore? env name
+    let some r := r? | continue
     let some mod := env.moduleOf? name | continue
     let range := DeclRange.ofRanges r
-    byModule := byModule.insert mod ((byModule[mod]?.getD #[]).push (name, range))
+    byModule := byModule.alter mod fun
+      | some rows => some (rows.push (name, range))
+      | none      => some #[(name, range)]
   return groupModuleRanges byModule
 
 /--
@@ -110,12 +119,15 @@ filtered by `inScope`.
 -/
 public def affectedModules (env : Environment) (seedModules : Array Name)
     (inScope : Name → Bool := fun _ => true) : Array Name := Id.run do
-  let mut affected : NameSet := seedModules.foldl (·.insert ·) {}
+  let mut affected : Std.HashSet Name :=
+    seedModules.foldl (init := Std.HashSet.emptyWithCapacity seedModules.size) (·.insert ·)
   let mut result : Array Name := #[]
-  for i in [:env.header.moduleNames.size] do
-    let mod := env.header.moduleNames[i]!
-    if affected.contains mod ||
-        env.header.moduleData[i]!.imports.any (fun imp => affected.contains imp.module) then
+  for h : i in 0...env.header.moduleNames.size do
+    let mod := env.header.moduleNames[i]
+    let importsAffected := match env.header.moduleData[i]? with
+      | some data => data.imports.any fun imp => affected.contains imp.module
+      | none      => false
+    if affected.contains mod || importsAffected then
       affected := affected.insert mod
       if inScope mod then
         result := result.push mod
@@ -138,11 +150,11 @@ public def buildReverseIndex (g : UnifiedGraph) (includeOverlays : Bool := false
   let mut rev : Std.HashMap Name (Array Name) := {}
   let addEdge (rev : Std.HashMap Name (Array Name)) (src dep : Name) :
       Std.HashMap Name (Array Name) :=
-    let cur := rev[dep]?.getD #[]
-    -- Because we process all edges of a given `src` consecutively, checking
-    -- `cur.back? == some src` deduplicates per-source in O(1).
-    if cur.back? == some src then rev
-    else rev.insert dep (cur.push src)
+    -- `alter` keeps both the map and inner array at refcount 1 (true O(1) push) and
+    -- deduplicates per-source in O(1) since all edges of `src` are processed together.
+    rev.alter dep fun
+      | some cur => some (if cur.back? == some src then cur else cur.push src)
+      | none     => some #[src]
   for src in g.nodes do
     if let some sigs := g.signatureEdges.find? src then
       for (dep, _) in sigs do
@@ -255,7 +267,9 @@ public def buildPrivateNameIndex (env : Environment) : Std.HashMap Name (Array N
   env.constants.fold (init := {}) fun acc name _ =>
     if isPrivateName name then
       let user := privateToUserName name
-      acc.insert user ((acc[user]?.getD #[]).push name)
+      acc.alter user fun
+        | some xs => some (xs.push name)
+        | none    => some #[name]
     else
       acc
 

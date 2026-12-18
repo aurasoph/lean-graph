@@ -41,7 +41,7 @@ open Lean System
   return imports.filter (fun (n : Name) => n.getRoot ∈ [`LeanGraph, `LeanGraphTest])
 
 /--
-info: #[`LeanGraphTest.Unused, `LeanGraphTest.Used, `LeanGraph.Imports.LeanGraph, `LeanGraph.Tools.ImportDiff]
+info: #[`LeanGraphTest.Unused, `LeanGraphTest.Used, `LeanGraph.Tools.ImportDiff]
 -/
 #guard_msgs in
 #eval do

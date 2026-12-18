@@ -17,30 +17,28 @@ open Lean
 /-!
 # Sorry Detection
 
-Identifies declarations that contain incomplete proofs (sorry).
-
-Useful for tracking proof obligations and incomplete work in a project.
+Identifies declarations and modules that contain `sorry` in their type or value.
 -/
 
-/--
-Array of all constant names which contain a `sorry`.
--/
+/-- Returns `true` if `info`'s type or value/proof body contains `sorry`. -/
+private def constantHasSorry (info : ConstantInfo) : Bool :=
+  info.type.hasSorry ||
+  match info with
+  | .thmInfo val    => val.value.hasSorry
+  | .defnInfo val   => val.value.hasSorry
+  | .opaqueInfo val => val.value.hasSorry
+  | _               => false
+
+/-- Returns the set of all constant names in `env` whose type or value contains `sorry`. -/
 public def allConstantsWithSorry (env : Environment) : NameSet :=
   env.constants.fold (init := ∅) fun acc name info =>
-    match info with
-    | .thmInfo val => if val.value.hasSorry then acc.insert name else acc
-    | .defnInfo val => if val.value.hasSorry then acc.insert name else acc
-    | .opaqueInfo val => if val.value.hasSorry then acc.insert name else acc
-    | .axiomInfo _ => acc
-    | .quotInfo _ => acc
-    | .inductInfo  _ => acc
-    | .ctorInfo _ => acc
-    | .recInfo _ => acc
+    if constantHasSorry info then acc.insert name else acc
 
-/--
-Array of all module names of modules containing at least one `sorry`.
--/
+/-- Returns the set of all module names in `env` containing at least one constant with `sorry`. -/
 public def allModulesWithSorry (env : Environment) : NameSet :=
-  (allConstantsWithSorry env).foldl (init := ∅) fun acc n => match env.getModuleFor? n with
-    | some module => acc.insert module
-    | none => acc -- TODO: should there be a warning/error if module cannot be found?
+  (allConstantsWithSorry env).foldl (init := ∅) fun acc n =>
+    match env.moduleOf? n with
+    | some mod => acc.insert mod
+    | none     => acc
+
+end LeanGraph

@@ -1,5 +1,6 @@
 /-
 Copyright (c) 2024 LeanGraph Contributors. All rights reserved.
+Modifications (c) 2026 Evan Wang. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 Authors: LeanGraph Contributors
 -/
@@ -7,9 +8,8 @@ module
 
 public import Lean.Environment
 public import Lean.CoreM
-import Lean.Data.NameMap.Basic
 import Lean.Structure
-public import LeanGraph.Graph.FilterCommon
+import LeanGraph.Graph.FilterCommon
 
 open Lean
 
@@ -17,82 +17,75 @@ open Lean
 # Structure and Typeclass Relationship Graph
 
 Captures two types of relationships:
-1. **Extends**: Explicit inheritance (A extends B)
-2. **Field**: Semantic composition (A has a field/parameter of type B)
+1. **Extends**: Explicit inheritance (`A extends B`)
+2. **Field**: Semantic composition (`A` has a field or parameter of type `B`)
 -/
 
 namespace Lean.Environment
 
-/-- Result of structure analysis -/
+/-- Result of structure/typeclass inheritance and field composition analysis. -/
 public structure StructureAnalysis where
+  /-- Direct inheritance edges (`struct ↦ parent structs`). -/
   extendsEdges : NameMap (Array Name)
+  /-- Field composition edges (`struct ↦ referenced non-parent structs`). -/
   fieldEdges : NameMap (Array Name)
+  /-- Set of all structure nodes appearing in either edge map. -/
   allNodes : NameSet
   deriving Inhabited
 
-/--
-Get the parent structures of a structure/class by examining its structure info.
--/
-private def getParentStructures (env : Environment) (structName : Name) : Array Name := Id.run do
-  if let some info := Lean.getStructureInfo? env structName then
-    return info.parentInfo.map (·.structName)
-  else
-    return #[]
+/-- Returns the direct parent structures of `structName`, or `#[]` if it is not a structure. -/
+private def getParentStructures (env : Environment) (structName : Name) : Array Name :=
+  match Lean.getStructureInfo? env structName with
+  | some info => info.parentInfo.map (·.structName)
+  | none      => #[]
 
 /--
-Extract structure/class names from an expression.
+Extracts all structure/class names referenced in `structName`'s constructor type,
+excluding `structName` itself and its direct parents.
+Uses `Lean.getStructureCtor` so custom constructor names are supported, and
+`Expr.getUsedConstants` for DAG-memoized traversal of all expression forms.
 -/
-private def extractStructuresFromExpr (env : Environment) (e : Expr) : NameSet :=
-  let rec walk (expr : Expr) (acc : NameSet) : NameSet :=
-    match expr with
-    | Expr.const n _ =>
-      if Lean.getStructureInfo? env n |>.isSome then acc.insert n else acc
-    | Expr.app f a =>
-      walk a (walk f acc)
-    | Expr.forallE _ t b _ =>
-      walk b (walk t acc)
-    | Expr.lam _ t b _ =>
-      walk b (walk t acc)
-    | _ => acc
-  walk e ∅
-
 private def getFieldDependencies (env : Environment) (structName : Name) : Array Name := Id.run do
-  let ctorName := structName.append `mk
-  match env.find? ctorName with
-  | none => return #[]
-  | some info =>
-    let fieldStructs := extractStructuresFromExpr env info.type
-    let parents := getParentStructures env structName |>.foldl (init := NameSet.empty) (·.insert ·)
-    let filtered := (fieldStructs.erase structName)
-    let filtered := parents.foldl (init := filtered) (·.erase ·)
-    return filtered.toArray
+  let some ctorName := (Lean.getStructureInfo? env structName).map fun _ =>
+    (Lean.getStructureCtor env structName).name | return #[]
+  let some info := env.find? ctorName | return #[]
+  let parents : Std.HashSet Name :=
+    (getParentStructures env structName).foldl (init := {}) (·.insert ·)
+  let mut out : Array Name := #[]
+  let mut seen : Std.HashSet Name := {}
+  for n in info.type.getUsedConstants do
+    if n != structName && !parents.contains n && (Lean.getStructureInfo? env n).isSome then
+      let (has, seen') := seen.containsThenInsert n
+      seen := seen'
+      if !has then
+        out := out.push n
+  return out
 
 /--
-Build the structure/typeclass relationship graph, distinguishing between
-inheritance (extends) and composition (fields).
+Builds the structure/typeclass relationship graph, distinguishing between
+inheritance (`extendsEdges`) and composition (`fieldEdges`).
 -/
-public def analyzeStructures (env : Environment) (includeAll : Bool := false) : CoreM StructureAnalysis := do
+public def analyzeStructures (env : Environment) (includeAll : Bool := false) :
+    CoreM StructureAnalysis := do
   let (extendsEdges, fieldEdges, allNodes) ←
     env.constants.foldM (init := ({}, {}, {})) fun (extendsEdges, fieldEdges, allNodes) name _ => do
       if !shouldIncludeConstant env name includeAll then
         return (extendsEdges, fieldEdges, allNodes)
 
-      if let some _sinfo := Lean.getStructureInfo? env name then
+      if (Lean.getStructureInfo? env name).isSome then
         let mut allNodes := allNodes.insert name
         let mut extendsEdges := extendsEdges
         let mut fieldEdges := fieldEdges
 
-        -- 1. Inheritance edges
         let parents := getParentStructures env name
         let filteredParents ← applyTransitiveClosure env parents includeAll
-        if filteredParents.size > 0 then
+        if !filteredParents.isEmpty then
           extendsEdges := extendsEdges.insert name filteredParents
           for p in filteredParents do allNodes := allNodes.insert p
 
-        -- 2. Field dependencies
         let fields := getFieldDependencies env name
         let filteredFields ← applyTransitiveClosure env fields includeAll
-        if filteredFields.size > 0 then
+        if !filteredFields.isEmpty then
           fieldEdges := fieldEdges.insert name filteredFields
           for f in filteredFields do allNodes := allNodes.insert f
 
@@ -100,28 +93,26 @@ public def analyzeStructures (env : Environment) (includeAll : Bool := false) : 
       else
         return (extendsEdges, fieldEdges, allNodes)
 
-  return { extendsEdges := extendsEdges, fieldEdges := fieldEdges, allNodes := allNodes }
+  return { extendsEdges, fieldEdges, allNodes }
 
-/-- Compatibility wrapper for the old structuresGraph API -/
-public def structuresGraph (env : Environment) (includeAll : Bool := false) : CoreM (NameMap (Array Name)) := do
+/-- Compatibility wrapper returning the combined extends + field dependency map. -/
+public def structuresGraph (env : Environment) (includeAll : Bool := false) :
+    CoreM (NameMap (Array Name)) := do
   let analysis ← analyzeStructures env includeAll
-  let mut combined : NameMap (Array Name) := {}
+  let mut combined : NameMap (Array Name) :=
+    analysis.allNodes.foldl (init := {}) fun acc name => acc.insert name #[]
 
-  -- Initialize with all nodes found (including leaf nodes)
-  for name in analysis.allNodes.toList do
-    combined := combined.insert name #[]
+  combined := analysis.extendsEdges.foldl (init := combined) fun acc name parents =>
+    acc.insert name parents
 
-  -- Add extends edges
-  for (name, parents) in analysis.extendsEdges.toList do
-    combined := combined.insert name parents
-
-  -- Merge field edges
-  for (name, fields) in analysis.fieldEdges.toList do
-    let existing := combined.find? name |>.getD #[]
-    let seen : NameSet := existing.foldl (·.insert ·) {}
-    let merged := (fields.foldl (init := (existing, seen)) fun (acc, s) f =>
-      if s.contains f then (acc, s) else (acc.push f, s.insert f)).1
-    combined := combined.insert name merged
+  combined := analysis.fieldEdges.foldl (init := combined) fun acc name fields =>
+    let existing := acc.find? name |>.getD #[]
+    let seen : Std.HashSet Name :=
+      existing.foldl (init := Std.HashSet.emptyWithCapacity existing.size) (·.insert ·)
+    let (merged, _) := fields.foldl (init := (existing, seen)) fun (arr, s) f =>
+      let (has, s') := s.containsThenInsert f
+      if has then (arr, s') else (arr.push f, s')
+    acc.insert name merged
 
   return combined
 

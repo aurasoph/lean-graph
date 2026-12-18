@@ -6,7 +6,6 @@ Authors: Evan Wang
 
 -- Test fixtures (small Lean files for testing import structure)
 import LeanGraphTest.AnotherFileWithTransitiveImports
--- import LeanGraphTest.Dot  -- TODO: Fix expected output comparison
 import LeanGraphTest.FileWithTransitiveImports
 import LeanGraphTest.FromSource
 import LeanGraphTest.Imports
@@ -25,6 +24,7 @@ import LeanGraphTest.UnifiedGraphTests
 import LeanGraphTest.FilteringTests
 import LeanGraphTest.OverlayModuleTests
 import LeanGraphTest.PerfAndQueryTests
+import LeanGraphTest.ExportAndGraphTests
 
 /-!
 Test library. Contains test fixtures and regression tests.
