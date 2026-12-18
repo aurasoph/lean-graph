@@ -13,17 +13,26 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lean: ["v4.35.0", "v4.37.0-rc1"]
+        lean: ["v4.35.0", "v4.36.0", "v4.37.0-rc1"]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Set Lean toolchain
-        run: echo "leanprover/lean4:${{ matrix.lean }}" > lean-toolchain
+      - name: Set Lean toolchain and matching Cli revision
+        run: |
+          echo "leanprover/lean4:${{ matrix.lean }}" > lean-toolchain
+          sed -i 's/rev = "v4\.[^"]*"/rev = "${{ matrix.lean }}"/' lakefile.toml
       - uses: leanprover/lean-action@v1
         with:
           build: false
+      - name: Update Cli manifest for matrix toolchain
+        run: lake update Cli
       - name: Build libraries and executables
-        run: lake build LeanGraph LeanGraphTest graph unused_transitive_imports export_statements test
+        run: |
+          lake build LeanGraph LeanGraphTest
+          lake build test
+          lake build graph
+          lake build unused_transitive_imports
+          lake build export_statements
       - name: Run test suite
         run: lake test
       - name: Verify `lake exe graph` works
