@@ -6,6 +6,7 @@ Authors: Jon Eugster
 module
 
 import Lean.Meta.Match.MatcherInfo
+import LeanGraph.Graph.Origin
 public import Lean.CoreM
 
 /-!
@@ -18,14 +19,14 @@ open Lean Meta Elab
 
 namespace LeanGraph
 
-/-- Note: copied from `Mathlib.Lean.Name` -/
+/--
+Adapted from `Mathlib.Lean.Name`: excludes `Lean.*` declarations plus the shared,
+private-aware `LeanGraph.Origin.isBlackListedDecl` (internal details, kernel
+auxiliaries, recursors, matchers).
+-/
 private def isBlackListed (declName : Name) : CoreM Bool := do
   if declName.toString.startsWith "Lean" then return true
-  let env ← getEnv
-  pure $ declName.isInternalDetail
-   || isAuxRecursor env declName
-   || isNoConfusion env declName
-  <||> isRec declName <||> isMatcher declName
+  return _root_.LeanGraph.Origin.isBlackListedDecl (← getEnv) declName
 
 /--
 Retrieve all names in the environment satisfying a predicate.

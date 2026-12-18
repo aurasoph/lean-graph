@@ -176,22 +176,68 @@ private def valDepsFor (cfg : RawGraphConfig) (env : Environment) (name : Name)
   else
     Lean.Environment.valueDeps env name info
 
+/-- Empty `UnifiedGraph` used as the fold seed of the raw builders. -/
+private def emptyRawGraph : UnifiedGraph := {
+  nodes := {}, nodeTypes := {}, nodeModules := {}, nodeDocstrings := {},
+  nodeInstances := {}, nodeTacticObjects := {},
+  signatureEdges := {}, proofEdges := {}, defEdges := {},
+  extendsEdges := {}, fieldEdges := {}, docRefEdges := {}
+}
+
+/--
+Add a single constant `name : info` (defined in `owner?`) to the raw kernel graph `g`.
+Shared by `buildRawKernelGraph` and `buildModuleRawGraph` so both produce
+identical nodes, metadata, and edges. Does not consult `cfg.moduleFilter`.
+-/
+private def addRawConstant (cfg : RawGraphConfig) (env : Environment)
+    (elabSet : Std.HashSet Name) (g : UnifiedGraph) (name : Name) (info : ConstantInfo)
+    (owner? : Option Name) : UnifiedGraph :=
+  let dt := classifyDeclarationType env name
+  let nodeDocstrings :=
+    if cfg.withDocstrings then
+      match pureDocString? env name with
+      | some doc => if doc.isEmpty then g.nodeDocstrings else g.nodeDocstrings.insert name doc
+      | none => g.nodeDocstrings
+    else g.nodeDocstrings
+  let nodeInstances :=
+    if Lean.Meta.isInstanceCore env name then g.nodeInstances.insert name
+    else g.nodeInstances
+  let nodeTacticObjects :=
+    if isTacticObject elabSet name info then g.nodeTacticObjects.insert name
+    else g.nodeTacticObjects
+  let sig := sigEdgesFor cfg info
+  let signatureEdges :=
+    if sig.isEmpty then g.signatureEdges else g.signatureEdges.insert name sig
+  let vals := valDepsFor cfg env name info
+  let (proofEdges, defEdges) :=
+    if vals.isEmpty then (g.proofEdges, g.defEdges)
+    else if dt == .theorem then (g.proofEdges.insert name vals, g.defEdges)
+    else (g.proofEdges, g.defEdges.insert name vals)
+  { g with
+    nodes := g.nodes.insert name
+    nodeTypes := g.nodeTypes.insert name dt
+    nodeModules := g.nodeModules.insert name (owner?.getD .anonymous)
+    nodeDocstrings
+    nodeInstances
+    nodeTacticObjects
+    signatureEdges
+    proofEdges
+    defEdges
+  }
+
 /--
 Pure, configurable builder for the raw kernel dependency graph.
 
 Walks `env.constants` via `fold` (zero `toList` materialization, no `CoreM` / `IO`),
 optionally scoped to modules matching `cfg.moduleFilter`. Tags instances and
 structural tactic/syntax objects (`nodeTacticObjects`).
+
+To extract a single imported module in `O(|module|)` instead of `O(|env|)`,
+use `buildModuleRawGraph`.
 -/
 public def buildRawKernelGraph (env : Environment) (cfg : RawGraphConfig := {}) : UnifiedGraph :=
   let elabSet := buildElabDeclSet env
-  let init : UnifiedGraph := {
-    nodes := {}, nodeTypes := {}, nodeModules := {}, nodeDocstrings := {},
-    nodeInstances := {}, nodeTacticObjects := {},
-    signatureEdges := {}, proofEdges := {}, defEdges := {},
-    extendsEdges := {}, fieldEdges := {}, docRefEdges := {}
-  }
-  env.constants.fold (init := init) fun g name info =>
+  env.constants.fold (init := emptyRawGraph) fun g name info =>
     let owner? := env.moduleOf? name
     let includeMod := match cfg.moduleFilter with
       | none => true
@@ -199,39 +245,42 @@ public def buildRawKernelGraph (env : Environment) (cfg : RawGraphConfig := {}) 
         | some mod => pred mod
         | none => false
     if !includeMod then g
-    else
-      let dt := classifyDeclarationType env name
-      let nodeDocstrings :=
-        if cfg.withDocstrings then
-          match pureDocString? env name with
-          | some doc => if doc.isEmpty then g.nodeDocstrings else g.nodeDocstrings.insert name doc
-          | none => g.nodeDocstrings
-        else g.nodeDocstrings
-      let nodeInstances :=
-        if Lean.Meta.isInstanceCore env name then g.nodeInstances.insert name
-        else g.nodeInstances
-      let nodeTacticObjects :=
-        if isTacticObject elabSet name info then g.nodeTacticObjects.insert name
-        else g.nodeTacticObjects
-      let sig := sigEdgesFor cfg info
-      let signatureEdges :=
-        if sig.isEmpty then g.signatureEdges else g.signatureEdges.insert name sig
-      let vals := valDepsFor cfg env name info
-      let (proofEdges, defEdges) :=
-        if vals.isEmpty then (g.proofEdges, g.defEdges)
-        else if dt == .theorem then (g.proofEdges.insert name vals, g.defEdges)
-        else (g.proofEdges, g.defEdges.insert name vals)
-      { g with
-        nodes := g.nodes.insert name
-        nodeTypes := g.nodeTypes.insert name dt
-        nodeModules := g.nodeModules.insert name (owner?.getD .anonymous)
-        nodeDocstrings
-        nodeInstances
-        nodeTacticObjects
-        signatureEdges
-        proofEdges
-        defEdges
-      }
+    else addRawConstant cfg env elabSet g name info owner?
+
+/--
+Per-module incremental extraction: build the raw kernel graph of the single
+module `modName`.
+
+Equivalent to `buildRawKernelGraph env { cfg with moduleFilter := some (· == modName) }`
+(any `cfg.moduleFilter` is overridden). When `modName` is an imported module
+(`env.header.moduleNames.findIdx? (· == modName) = some idx`), only the
+constants listed in `env.header.moduleData[idx].constNames` are visited, giving
+`O(|module|)` graph extraction instead of a scan over every constant in the
+environment. For the main module (or an unknown module) it falls back to the
+filtered full fold.
+
+Note: `buildElabDeclSet` (the elaborator-attribute index used for tactic-object
+tagging) is still computed once from the environment's attribute states.
+-/
+public def buildModuleRawGraph (env : Environment) (modName : Name)
+    (cfg : RawGraphConfig := {}) : UnifiedGraph :=
+  let cfg := { cfg with moduleFilter := some (· == modName) }
+  let modData? : Option ModuleData :=
+    (env.header.moduleNames.findIdx? (· == modName)).bind fun idx =>
+      env.header.moduleData[idx]?
+  match modData? with
+  | none => buildRawKernelGraph env cfg
+  | some modData =>
+    let elabSet := buildElabDeclSet env
+    modData.constNames.foldl (init := emptyRawGraph) fun g name =>
+      match env.find? name with
+      | none => g
+      | some info =>
+        -- Guard against any constant whose owner disagrees with the module table,
+        -- so the result is exactly the `moduleFilter := some (· == modName)` graph.
+        let owner? := env.moduleOf? name
+        if owner? == some modName then addRawConstant cfg env elabSet g name info owner?
+        else g
 
 /--
 Build the raw, unfiltered kernel dependency graph in `CoreM` with configurable options.

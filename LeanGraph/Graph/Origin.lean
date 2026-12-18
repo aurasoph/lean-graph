@@ -173,11 +173,37 @@ public def findDeclRangesCore? (env : Environment) (name : Name) : Option Declar
   Lean.declRangeExt.find? (level := .exported) env name <|>
     Lean.declRangeExt.find? (level := .server) env name
 
-private def toDeclRange (r : DeclarationRanges) : DeclRange :=
+/-- Compress a persisted `DeclarationRanges` (full `range`) into a 16-byte `DeclRange`. -/
+public def DeclRange.ofRanges (r : DeclarationRanges) : DeclRange :=
   { startLine := r.range.pos.line.toUInt32
     startCol  := r.range.pos.column.toUInt32
     endLine   := r.range.endPos.line.toUInt32
     endCol    := r.range.endPos.column.toUInt32 }
+
+/-! ### Shared declaration blacklist
+
+Single source of truth for "compiler/kernel-generated, never human-facing"
+declarations. Used by `Lean.Environment.shouldIncludeConstant` (`FilterCommon`),
+the GEXF per-file declaration counter, and `Lean.Name.LeanGraph.allNames`.
+-/
+
+/--
+Kernel/elaborator-generated auxiliaries attached to inductive types: auxiliary
+recursors (`casesOn`, `recOn`, `brecOn`, `below`, …), `noConfusion`, and
+recursors (`rec`).
+-/
+public def isKernelAuxDecl (env : Environment) (name : Name) : Bool :=
+  isAuxRecursor env name || isNoConfusion env name || isRecCore env name
+
+/--
+Shared, private-aware declaration blacklist: internal-detail names (checked
+*after* `privateToUserName`, so non-`public` declarations of `module` files are
+not dropped), kernel auxiliaries (`isKernelAuxDecl`), and `match_N` matchers.
+-/
+public def isBlackListedDecl (env : Environment) (name : Name) : Bool :=
+  (privateToUserName name).isInternalDetail ||
+  isKernelAuxDecl env name ||
+  Lean.Meta.isMatcherCore env name
 
 private def collectOriginCore (env : Environment) (elabSet : Std.HashSet Name)
     (eqnInv : PHashMap Name Name) (name : Name) : DeclOrigin := Id.run do
@@ -188,7 +214,7 @@ private def collectOriginCore (env : Environment) (elabSet : Std.HashSet Name)
   let isMeta   := Lean.isMarkedMeta env name
   let isEqn    := eqnInv.contains name
   let isRes    := Lean.isReservedName env name
-  let isAux    := isAuxRecursor env name || isNoConfusion env name || isRecCore env name
+  let isAux    := isKernelAuxDecl env name
   let isTac    := match env.find? name with
     | some info => isTacticObject elabSet name info
     | none      => elabSet.contains name
@@ -200,7 +226,7 @@ private def collectOriginCore (env : Environment) (elabSet : Std.HashSet Name)
       findDeclRangesCore? env name.getPrefix <|> findDeclRangesCore? env name
     else
       findDeclRangesCore? env name
-  let range? := ranges?.map toDeclRange
+  let range? := ranges?.map DeclRange.ofRanges
   let userWritten := range?.isSome && !generated
   let projections :=
     (Lean.getStructureInfo? env name).map (fun info => info.fieldInfo.map (·.projFn)) |>.getD #[]

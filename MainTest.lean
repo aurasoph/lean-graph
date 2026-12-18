@@ -10,6 +10,8 @@ import LeanGraphTest.ProofDepsTests
 import LeanGraphTest.UnifiedGraphTests
 import LeanGraphTest.FilteringTests
 import LeanGraphTest.RegressionTests
+import LeanGraphTest.OverlayModuleTests
+import LeanGraphTest.PerfAndQueryTests
 
 /-!
 # Test Executable
@@ -47,6 +49,8 @@ def main : IO UInt32 := do
   failures := failures + (← runSuite "ProofDepsTests" (LeanGraphTest.ProofDeps.runProofDepsTests env))
   failures := failures + (← runSuite "UnifiedGraphTests" (LeanGraphTest.runUnifiedGraphTests env))
   failures := failures + (← runSuite "FilteringTests" (LeanGraphTest.runFilteringTests env))
+  failures := failures + (← runSuite "OverlayModuleTests" (LeanGraphTest.OverlayModule.runOverlayModuleTests env))
+  failures := failures + (← runSuite "PerfAndQueryTests" (LeanGraphTest.PerfAndQuery.runPerfAndQueryTests env))
   failures := failures + (← runSuite "RegressionTests.testFilteringAPIs" (do
     let _ ← LeanGraphTest.testFilteringAPIs.toIO
       { fileName := "<test>", fileMap := default } { env }))

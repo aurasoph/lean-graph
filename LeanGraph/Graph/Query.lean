@@ -26,6 +26,8 @@ Pure, reusable queries over `Environment`, `UnifiedGraph`, and `DeclOrigin`:
 - `buildReverseIndex`: invert a `UnifiedGraph` into reverse dependency lists
 - `bfs`: depth-bounded breadth-first search returning `(Name × Nat × Option Name)`
   with shallowest-parent attribution
+- `bfsTagged`: two-edge-kind BFS (e.g. reverse uses + command siblings) that
+  reports the discovering edge kind without concatenating neighbor arrays
 - `resolveUserName` / `buildPrivateNameIndex` / `resolveUserNameWith`:
   private-aware name lookup handling `privateToUserName`
 -/
@@ -96,12 +98,7 @@ public def commandSiblingsFromEnv (env : Environment) (names : Array Name) :
   for name in names do
     let some r := findDeclRangesCore? env name | continue
     let some mod := env.moduleOf? name | continue
-    let range : DeclRange := {
-      startLine := r.range.pos.line.toUInt32
-      startCol  := r.range.pos.column.toUInt32
-      endLine   := r.range.endPos.line.toUInt32
-      endCol    := r.range.endPos.column.toUInt32
-    }
+    let range := DeclRange.ofRanges r
     byModule := byModule.insert mod ((byModule[mod]?.getD #[]).push (name, range))
   return groupModuleRanges byModule
 
@@ -198,6 +195,53 @@ public def bfs (seeds : Array Name) (next : Name → Array Name)
         if !seen.contains v then
           seen := seen.insert v
           result := result.push (v, nextDepth, some u)
+          nextFrontier := nextFrontier.push v
+    frontier := nextFrontier
+    depth := nextDepth
+  return result
+
+/--
+Depth-bounded breadth-first search from `seeds` along two edge functions,
+tagging each discovery with the edge kind that produced it.
+
+Behaves like `bfs seeds (fun u => primary u ++ secondary u) maxDepth?` but never
+allocates the concatenated neighbor array, and reports the edge kind directly.
+
+Returns visited nodes in BFS discovery order as `(name, depth, parentInfo?)`:
+- Every (deduplicated) seed gets `(seed, 0, none)`.
+- A node `v` first discovered through `primary u` gets `(v, depth, some (u, false))`.
+- A node `v` first discovered through `secondary u` gets `(v, depth, some (u, true))`.
+- For each frontier node `u`, `primary u` is fully expanded before `secondary u`,
+  so when `v` is reachable from `u` by both kinds, the primary edge wins.
+- When `maxDepth? = some d`, nodes at depth `d` are included in the result
+  but are not expanded further.
+-/
+public def bfsTagged (seeds : Array Name)
+    (primary : Name → Array Name) (secondary : Name → Array Name)
+    (maxDepth? : Option Nat := none) : Array (Name × Nat × Option (Name × Bool)) := Id.run do
+  let mut seen : Std.HashSet Name := {}
+  let mut result : Array (Name × Nat × Option (Name × Bool)) := #[]
+  let mut frontier : Array Name := #[]
+  for s in seeds do
+    if !seen.contains s then
+      seen := seen.insert s
+      result := result.push (s, 0, none)
+      frontier := frontier.push s
+  let mut depth : Nat := 0
+  while !frontier.isEmpty do
+    if maxDepth? == some depth then break
+    let nextDepth := depth + 1
+    let mut nextFrontier : Array Name := #[]
+    for u in frontier do
+      for v in primary u do
+        if !seen.contains v then
+          seen := seen.insert v
+          result := result.push (v, nextDepth, some (u, false))
+          nextFrontier := nextFrontier.push v
+      for v in secondary u do
+        if !seen.contains v then
+          seen := seen.insert v
+          result := result.push (v, nextDepth, some (u, true))
           nextFrontier := nextFrontier.push v
     frontier := nextFrontier
     depth := nextDepth

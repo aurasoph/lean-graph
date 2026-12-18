@@ -166,6 +166,111 @@ lake exe graph --mode unified --to Mathlib output.ndjson
 
 See [FILTERING.md](docs/FILTERING.md) and `lake exe graph --help` for all options.
 
+## Binary snapshot export (`--snapshot-out`)
+
+`lake exe graph` can write a compact binary `IndexedSnapshot` (`LGSN` v1 format) of
+the whole raw kernel graph. Downstream tools can then run reverse-dependency queries
+without importing Mathlib again:
+
+```bash
+# Write the snapshot and print its SnapshotStats
+lake exe graph --to Mathlib --snapshot-out mathlib_graph.bin
+
+# Same, but store explicit editable scopes (used by `affectedModules`)
+lake exe graph --to MyProject --snapshot-out graph.bin --snapshot-scope MyProject
+
+# `--mode snapshot` is shorthand for `--snapshot-out leangraph_snapshot.bin`
+lake exe graph --to Mathlib --mode snapshot
+```
+
+The snapshot is built from `buildRawKernelGraph env { withSigMeta := false, withKernelAux := true }`
+plus `collectOrigins`. Scopes default to the root of the first `--to` module (e.g. `Mathlib`).
+Snapshot export runs on its own: any other output files given on the command line are ignored.
+On success it prints a line like:
+
+```
+Snapshot stats: nodes=… modules=… revEdges=… sibEdges=… userWritten=… private=…
+```
+
+## Library API
+
+`public import LeanGraph` re-exports everything below. The library is `module`-clean,
+so downstream `module` files don't need `import all`.
+
+### Raw kernel graph — `LeanGraph.Graph.Unified` (namespace `LeanGraph.Unified`)
+
+- `buildRawKernelGraph (env) (cfg : RawGraphConfig := {}) : UnifiedGraph` is a pure builder
+  (no `CoreM`) that walks `env.constants` once. Its nodes are constants; its edges are
+  `getUsedConstants` over each constant's type (signature edges) and value (proof/def edges).
+  `RawGraphConfig` fields:
+  `moduleFilter : Option (Name → Bool)`, `withDocstrings`, `withSigMeta` (per-edge
+  `SigEdgeMeta`, or names only when `false`), `withKernelAux` (inductive ctors/`all` and
+  recursor rules), `verbose`.
+- `buildModuleRawGraph (env) (modName) (cfg := {}) : UnifiedGraph` extracts a single module.
+  It returns the same graph as `buildRawKernelGraph env { cfg with moduleFilter := some (· == modName) }`.
+  For imported modules it only visits `env.header.moduleData[idx].constNames`, so the cost
+  is `O(|module|)` instead of `O(|env|)`. Any `cfg.moduleFilter` you pass is overridden.
+- `rawUnifiedGraphWith` / `rawUnifiedGraph` / `unifiedGraph` are the `CoreM` builders. The
+  last one gives the filtered, readable view used by `--mode unified --readable`.
+- `classifyDeclarationType env name : DeclarationType`.
+
+### Declaration origins — `LeanGraph.Graph.Origin` (namespace `LeanGraph.Origin`)
+
+- `DeclRange` is a 16-byte source span. `DeclRange.ofRanges` converts from `DeclarationRanges`.
+- `DeclOrigin` holds `UInt16` flag bits (`flagGenerated`, `flagUserWritten`, `flagPrivate`,
+  `flagInstance`, `flagProjection`, `flagMeta`, `flagTacticOrSyntax`, `flagEqnThm`, `flagReserved`)
+  plus an optional `DeclRange` and the structure's projections.
+- `collectOrigin` / `collectOriginWith` / `collectOrigins` extract origins with no `Json`
+  and no `CoreM`. They handle private names.
+- `findDeclRangesCore?` looks up ranges at both the `.exported` and `.server` levels.
+- Shared blacklist used by every LeanGraph filter: `isKernelAuxDecl` (aux recursors,
+  `noConfusion`, `rec`) and `isBlackListedDecl`. The second one adds internal-detail names and
+  matchers. It checks internal-detail names only after `privateToUserName`, so non-`public`
+  declarations in `module` files are kept.
+- Structural tactic/syntax detection: `buildElabDeclSet`, `isTacticObject`,
+  `returnsElabMonad`, `isSyntaxDescr`.
+
+### Graph queries — `LeanGraph.Graph.Query` (namespace `LeanGraph.Query`)
+
+- `buildReverseIndex g (includeOverlays := false)` maps each dependency to its users.
+- `bfs seeds next (maxDepth?)` is a breadth-first search that returns `(name, depth, parent?)`,
+  attributing each node to its shallowest parent.
+- `commandSiblings` / `commandSiblingsFromEnv` group declarations that come from the same
+  source command (`@[to_additive]` twins, `where` helpers, inductive + ctors).
+- `affectedModules env seeds inScope` gives the reverse import closure in topological order.
+- `resolveUserName` / `buildPrivateNameIndex` / `resolveUserNameWith` look up names
+  while handling `private` declarations.
+
+### Binary snapshots — `LeanGraph.Graph.Snapshot` (namespace `LeanGraph.Snapshot`)
+
+`IndexedSnapshot` is a dense, `UInt32`-indexed graph. It stores the module DAG,
+per-node module/flags/range, and CSR arrays for reverse dependencies and command siblings.
+
+- `IndexedSnapshot.build env graph origins scopes`, then `save path` / `load path`
+  (or `toBytes` / `fromBytes`). The binary format is versioned (`LGSN` v1), and `fromBytes`
+  rejects corrupt input with an error instead of panicking.
+- Queries that need no `Environment`: `bfsReverseWithSiblings`, `affectedModules`,
+  `resolveUserName` (handles private names and `«»` quoting), `revNeighbors`, `sibNeighbors`,
+  `moduleOf?`, `moduleIdxOf?`.
+- `IndexedSnapshot.withOverlayEdges snap extraRevEdges` merges external, source-only edges
+  into the reverse CSR. Examples are Jixia/InfoTree `simp` lemma uses, `attribute`, `open`, and
+  `notation`. Each pair `(dep, src)` adds the reverse edge `dep → src` ("`src` uses `dep`").
+  - Unknown names and self-loops are ignored.
+  - Edges that already exist, or appear twice in the input, are added only once.
+  - Existing edges keep their order.
+  - The result is an ordinary snapshot: it round-trips through `toBytes`/`fromBytes` with no
+    format change. After serialization, overlay edges can't be told apart from kernel edges.
+
+  ```lean
+  let snap ← IndexedSnapshot.load "mathlib_graph.bin"
+  let snap := snap.withOverlayEdges #[(`Foo.simpLemma, `Bar.thmUsingSimp)]
+  let ids := snap.resolveUserName `Foo.simpLemma
+  let affected := snap.bfsReverseWithSiblings ids
+  ```
+- `IndexedSnapshot.stats : SnapshotStats` returns `nodeCount`, `moduleCount`, `revEdgeCount`,
+  `sibEdgeCount`, `userWrittenCount`, and `privateCount`. `SnapshotStats` also has `render`
+  and a `ToString` instance.
+
 ## License
 
 Graphs are derived from [Mathlib4](https://github.com/leanprover-community/mathlib4) (Apache 2.0).

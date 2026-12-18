@@ -23,6 +23,8 @@ import LeanGraphTest.RegressionTests
 import LeanGraphTest.ProofDepsTests
 import LeanGraphTest.UnifiedGraphTests
 import LeanGraphTest.FilteringTests
+import LeanGraphTest.OverlayModuleTests
+import LeanGraphTest.PerfAndQueryTests
 
 /-!
 Test library. Contains test fixtures and regression tests.

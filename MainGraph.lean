@@ -20,6 +20,8 @@ import LeanGraph.Graph.TypeDeps
 import LeanGraph.Graph.ProofDeps
 import LeanGraph.Graph.Structures
 import LeanGraph.Graph.Unified
+import LeanGraph.Graph.Origin
+import LeanGraph.Graph.Snapshot
 import LeanGraph.Imports.LeanGraph
 import LeanGraph.Imports.RequiredModules
 import LeanGraph.Lean.Environment
@@ -36,6 +38,24 @@ This is a replacement for Lean 3's `leanproject import-graph` tool.
 open Cli
 
 open Lean Core System LeanGraph
+
+/--
+Build the full raw kernel graph of `env` (names-only signature edges, kernel
+auxiliary edges, no docstrings), collect `DeclOrigin`s, and write an `LGSN` v1
+`IndexedSnapshot` to `path`, printing its `SnapshotStats` to stdout.
+-/
+def exportSnapshot (env : Environment) (scopes : Array Name) (path : FilePath) : IO Unit := do
+  IO.eprintln "[Snapshot] Building raw kernel graph..."
+  let g := LeanGraph.Unified.buildRawKernelGraph env
+    { withDocstrings := false, withSigMeta := false, withKernelAux := true }
+  let names := g.nodes.toArray
+  IO.eprintln s!"[Snapshot] Collecting origins for {names.size} constants..."
+  let origins := LeanGraph.Origin.collectOrigins env names
+  IO.eprintln "[Snapshot] Building indexed snapshot..."
+  let snap := LeanGraph.Snapshot.IndexedSnapshot.build env g origins scopes
+  snap.save path
+  IO.println s!"Wrote LeanGraph snapshot to {path}"
+  IO.println s!"Snapshot stats: {snap.stats}"
 
 open IO.FS IO.Process Name in
 /-- Implementation of the import graph command line program. -/
@@ -66,6 +86,21 @@ def importGraphCLI (args : Cli.Parsed) : IO UInt32 := do
   unsafe Lean.enableInitializersExecution
   let env ← importModules (to.map ({module := ·})) {} (trustLevel := 1024)
     (loadExts := true) (level := .private)
+
+  -- Binary snapshot export (`--snapshot-out <path>` or `--mode snapshot`) is a
+  -- standalone action: it writes only the `.bin` snapshot and prints its stats.
+  let snapshotOut? : Option String := (args.flag? "snapshot-out").map (·.as! String)
+  let snapshotMode : Bool := match args.flag? "mode" with
+    | some modeFlag => (modeFlag.as! String).toLower == "snapshot"
+    | none => false
+  if snapshotOut?.isSome || snapshotMode then
+    let path : FilePath := snapshotOut?.getD "leangraph_snapshot.bin"
+    let scopes : Array Name := match args.flag? "snapshot-scope" with
+      | some s => s.as! (Array ModuleName)
+      | none => #[LeanGraph.getModule to[0]!]
+    exportSnapshot env scopes path
+    return 0
+
   let outFiles ← try (do
     let toModule := LeanGraph.getModule to[0]!
 
@@ -95,7 +130,7 @@ def importGraphCLI (args : Cli.Parsed) : IO UInt32 := do
         | "imports" | "" =>
           pure (env.importGraph, false, false)
         | other =>
-          throw <| IO.userError s!"Unknown graph mode: '{other}'. Valid modes: imports, type-deps, proof-deps, hierarchy, structures, unified"
+          throw <| IO.userError s!"Unknown graph mode: '{other}'. Valid modes: imports, type-deps, proof-deps, hierarchy, structures, unified, snapshot"
       | none => pure (env.importGraph, false, false)
 
     -- Handle unified mode separately since it has a different type
@@ -330,7 +365,9 @@ def graph : Cmd := `[Cli|
    If you are working in a downstream project, use `lake exe graph --to MyProject`."
 
   FLAGS:
-    "mode" : String;           "Graph mode: 'imports' (default), 'type-deps'/'blueprint', 'proof-deps'/'logic', 'hierarchy'/'triangles'/'structures', 'unified'."
+    "mode" : String;           "Graph mode: 'imports' (default), 'type-deps'/'blueprint', 'proof-deps'/'logic', 'hierarchy'/'triangles'/'structures', 'unified', 'snapshot' (same as --snapshot-out leangraph_snapshot.bin)."
+    "snapshot-out" : String;   "Export the full raw kernel graph as a binary LGSN v1 IndexedSnapshot to this path (e.g. graph.bin), print SnapshotStats, and exit. Ignores other outputs."
+    "snapshot-scope" : Array ModuleName; "With --snapshot-out / --mode snapshot: editable scope prefixes stored in the snapshot (used by affectedModules). Default: the root of the first --to module."
     "readable";                "For unified mode: emit the filtered, human-readable view (inclusion filter + expand-through + structure/docref overlays). Default: the raw, unfiltered kernel dependency graph (all constants; faithful getUsedConstants edges)."
     "include-aux";             "EXHAUSTIVE MODE: Include all declarations (auto-generated, private, internal, etc.). Default (without flag): human-written declarations only."
     "edge-types" : String;     "For unified mode: comma-separated edge types to include. Valid: extends,field,sig,proof,def,docref. Default: all."

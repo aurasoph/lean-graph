@@ -18,6 +18,7 @@ public import LeanGraph.Graph.FilterCommon
 public import LeanGraph.Graph.Origin
 public import LeanGraph.Graph.ProofDeps
 public import LeanGraph.Graph.Query
+public import LeanGraph.Graph.Snapshot
 public import LeanGraph.Graph.Structures
 public import LeanGraph.Graph.TransitiveClosure
 public import LeanGraph.Graph.TypeDeps

@@ -9,6 +9,7 @@ module
 public import Lean.Data.NameMap.Basic
 public import Lean.Environment
 import Lean.Meta.Match.MatcherInfo
+import LeanGraph.Graph.Origin
 
 open Lean
 
@@ -23,17 +24,16 @@ enabling interactive exploration of large dependency networks.
 
 namespace LeanGraph
 
-open Elab Meta in
-/-- Filter Lean internal declarations -/
+/--
+Filter Lean internal declarations: the shared `LeanGraph.Origin.isBlackListedDecl`
+(private-aware internal details, kernel auxiliaries, matchers) plus a few
+GEXF-specific exclusions (`sorryAx`, `*.inj`, `*.noConfusionType`).
+-/
 private def isBlackListed (env : Environment) (declName : Name) : Bool :=
   declName == ``sorryAx
   || declName matches .str _ "inj"
   || declName matches .str _ "noConfusionType"
-  || declName.isInternalDetail
-  || isAuxRecursor env declName
-  || isNoConfusion env declName
-  || isRecCore env declName
-  || isMatcherCore env declName
+  || _root_.LeanGraph.Origin.isBlackListedDecl env declName
 
 /-- Get number of non-blacklisted declarations per file. -/
 private def getNumberOfDeclsPerFile (env : Environment) : NameMap Nat :=

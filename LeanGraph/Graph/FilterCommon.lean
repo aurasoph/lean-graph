@@ -14,6 +14,7 @@ import Lean.DeclarationRange
 import Lean.Meta.Match.MatcherInfo
 import Lean.Meta.Match.MatchEqsExt
 import Lean.Structure
+import LeanGraph.Graph.Origin
 
 open Lean Meta
 
@@ -42,23 +43,24 @@ Pass `includeAll := true` to bypass all filtering (debug / exhaustive mode).
 
 namespace Lean.Environment
 
-/-- Look up persisted declaration ranges across both `.exported` (private imports) and `.server` levels. -/
-private def findDeclRanges? (env : Environment) (name : Name) : Option DeclarationRanges :=
-  Lean.declRangeExt.find? (level := .exported) env name <|>
-    Lean.declRangeExt.find? (level := .server) env name
+/-
+Declaration-range lookup and the internal/aux/matcher blacklist are shared with
+`LeanGraph.Origin` (`findDeclRangesCore?`, `isBlackListedDecl`) so every filter
+in LeanGraph agrees on which declarations are compiler-generated.
+-/
 
 /--
 Determine if a declaration represents part of the "Explicit API" (written by a human).
 Identifies compiler-generated "ghost" declarations by checking source position.
 -/
 public def isExplicitAPI (env : Environment) (name : Name) : Bool :=
-  match findDeclRanges? env name with
+  match LeanGraph.Origin.findDeclRangesCore? env name with
   | none => false
   | some ranges =>
     match name.getPrefix with
     | .anonymous => true
     | prefixName =>
-      match findDeclRanges? env prefixName with
+      match LeanGraph.Origin.findDeclRangesCore? env prefixName with
       | none => true
       | some parentRanges =>
         ranges.selectionRange.pos != parentRanges.selectionRange.pos
@@ -128,7 +130,8 @@ public def getParentDeclaration (env : Environment) (name : Name) : Name :=
     | .recInfo val => val.name.getPrefix
     | _ =>
       let parent := name.getPrefix
-      match findDeclRanges? env name, findDeclRanges? env parent with
+      match LeanGraph.Origin.findDeclRangesCore? env name,
+            LeanGraph.Origin.findDeclRangesCore? env parent with
       | some r1, some r2 =>
         if r1.selectionRange.pos == r2.selectionRange.pos then parent else name
       | _, _ => name
@@ -158,13 +161,10 @@ public def shouldIncludeConstant (env : Environment) (name : Name)
     (includeAll : Bool := false) : Bool :=
   if includeAll then true
   else
-    let userName := privateToUserName name
-    !userName.isInternalDetail &&
+    -- Shared blacklist: private-aware `isInternalDetail`, aux recursors,
+    -- `noConfusion`, recursors, and matchers.
+    !LeanGraph.Origin.isBlackListedDecl env name &&
     isExplicitAPI env name &&
-    !isAuxRecursor env name &&
-    !isNoConfusion env name &&
-    !(env.find? name matches some (.recInfo _)) &&
-    !(Lean.Meta.getMatcherInfoCore? env name |>.isSome) &&
     !isStructureParentAccessor env name &&
     !isProjectionFn env name
     -- Anonymous instances (matched by `isLikelyInstance`) are kept; they're
