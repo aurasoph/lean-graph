@@ -22,9 +22,9 @@ import LeanGraph.Graph.Structures
 import LeanGraph.Graph.Unified
 import LeanGraph.Imports.LeanGraph
 import LeanGraph.Imports.RequiredModules
+import LeanGraph.Lean.Environment
 import LeanGraph.Lean.Name
 import LeanGraph.Util.CurrentModule
-import LeanGraph.Util.FindSorry
 import Lean.Data.NameMap.AdditionalOperations
 
 /-!
@@ -64,7 +64,8 @@ def importGraphCLI (args : Cli.Parsed) : IO UInt32 := do
   let includeAll := args.hasFlag "include-aux"
 
   unsafe Lean.enableInitializersExecution
-  let env ← importModules (to.map ({module := ·})) {} (trustLevel := 1024) (loadExts := true)
+  let env ← importModules (to.map ({module := ·})) {} (trustLevel := 1024)
+    (loadExts := true) (level := .private)
   let outFiles ← try (do
     let toModule := LeanGraph.getModule to[0]!
 
@@ -125,8 +126,8 @@ def importGraphCLI (args : Cli.Parsed) : IO UInt32 := do
               match (o : FilePath).extension with
               | none | some "dot" => true
               | _ => false)
-        for output in dotOutputs do
-          LeanGraph.Unified.Export.writeUnifiedGraphToFile unifiedGraph output allowedEdgeTypes
+        for (output : String) in dotOutputs do
+          LeanGraph.Unified.Export.writeUnifiedGraphToFile unifiedGraph ⟨output⟩ allowedEdgeTypes
 
       -- Write unified NDJSON file
       if extensions.contains "ndjson" then
@@ -154,12 +155,12 @@ def importGraphCLI (args : Cli.Parsed) : IO UInt32 := do
                 | some "dot" => true
                 | _ => false)
 
-          for output in outputs do
+          for (output : String) in outputs do
             match (output : FilePath).extension with
             | some "csv" =>
-              LeanGraph.Unified.Aggregation.writeModuleGraphToCSV moduleGraph output
+              LeanGraph.Unified.Aggregation.writeModuleGraphToCSV moduleGraph ⟨output⟩
             | some "dot" =>
-              LeanGraph.Unified.Aggregation.writeModuleGraphToDot moduleGraph output
+              LeanGraph.Unified.Aggregation.writeModuleGraphToDot moduleGraph ⟨output⟩
             | _ => pure ()
 
           if aggMode == "namespace" then
@@ -192,9 +193,7 @@ def importGraphCLI (args : Cli.Parsed) : IO UInt32 := do
 
     -- Helper to get the module that defines a constant (for constant-level graphs)
     let getDefiningModule (n : Name) : Name :=
-      match env.getModuleIdxFor? n with
-      | some idx => env.header.moduleNames[idx.toNat]!
-      | none => n -- fallback: constant not in imported modules, use name as-is
+      (env.moduleOf? n).getD n
 
     -- Helper to check if a name belongs to the target package
     -- For module-level graphs: check if name has toModule as prefix
@@ -257,8 +256,8 @@ def importGraphCLI (args : Cli.Parsed) : IO UInt32 := do
             match (o : FilePath).extension with
             | none | some "dot" => true
             | _ => false)
-      for output in dotOutputs do
-        IO.FS.withFile output .write fun handle =>
+      for (output : String) in dotOutputs do
+        IO.FS.withFile ⟨output⟩ .write fun handle =>
           writeDotGraph handle graph
 
     -- Create GEXF output (needed for HTML embedding, must be returned as string)
@@ -333,10 +332,7 @@ def graph : Cmd := `[Cli|
   FLAGS:
     "mode" : String;           "Graph mode: 'imports' (default), 'type-deps'/'blueprint', 'proof-deps'/'logic', 'hierarchy'/'triangles'/'structures', 'unified'."
     "readable";                "For unified mode: emit the filtered, human-readable view (inclusion filter + expand-through + structure/docref overlays). Default: the raw, unfiltered kernel dependency graph (all constants; faithful getUsedConstants edges)."
-    "include-aux";             "EXHAUSTIVE MODE: Include all 308k declarations (auto-generated, private, internal, etc.). Default (without flag): only 46k human-written declarations. Use for: full refactoring scope, compliance audits, or understanding Lean's internals."
-    "include-instances";       "Include typeclass instances. Default: exclude (instances create noise and are mechanically derived)."
-    "show-transitive";         "Show transitively redundant edges."
-    "mathematical";            "Filter out ubiquitous constants (Eq, rfl, Nat, etc.) to provide a cleaner mathematical map."
+    "include-aux";             "EXHAUSTIVE MODE: Include all declarations (auto-generated, private, internal, etc.). Default (without flag): human-written declarations only."
     "edge-types" : String;     "For unified mode: comma-separated edge types to include. Valid: extends,field,sig,proof,def,docref. Default: all."
     "aggregate" : String;      "For unified mode: aggregate to a coarser level. 'module' groups by source file (CSV or DOT). 'namespace' also adds depth-2 namespace grouping (CSV only)."
     "to" : Array ModuleName;   "Only show the upstream imports of the specified modules."
@@ -346,8 +342,6 @@ def graph : Cmd := `[Cli|
     "include-deps";            "Include used files from other libraries (not including Lean itself and `std`)"
     "include-std";             "Include used files from the Lean standard library (implies `--include-deps`)"
     "include-lean";            "Include used files from Lean itself (implies `--include-deps` and `--include-std`)"
-    "mark-package";            "Visually highlight the package containing the first `--to` target (used in combination with some `--include-XXX`)."
-    "mark-sorry";              "Visually highlight modules containing sorries."
 
   ARGS:
     ...outputs : String;  "Filename(s) for the output. \

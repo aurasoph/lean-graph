@@ -1,5 +1,5 @@
 name: Build
-run-name: Build the project
+run-name: Build and test LeanGraph
 on:
   push:
     branches:
@@ -10,14 +10,23 @@ on:
   workflow_dispatch:
 jobs:
   build:
+    strategy:
+      fail-fast: false
+      matrix:
+        lean: ["v4.35.0", "v4.37.0-rc1"]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Set Lean toolchain
+        run: echo "leanprover/lean4:${{ matrix.lean }}" > lean-toolchain
       - uses: leanprover/lean-action@v1
         with:
-          check-reservoir-eligibility: true
-      # use setup from lean-action to perform the following steps
-      - name: verify `lake exe graph` works
+          build: false
+      - name: Build libraries and executables
+        run: lake build LeanGraph LeanGraphTest graph export_statements test
+      - name: Run test suite
+        run: lake exe test
+      - name: Verify `lake exe graph` works
         run: |
-          lake exe graph
-          rm import_graph.dot
+          lake exe graph --to LeanGraph
+          rm -f import_graph.dot

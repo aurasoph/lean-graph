@@ -48,7 +48,7 @@ public inductive EdgeType where
   | docRef : EdgeType
   deriving Inhabited, BEq, Hashable, Repr
 
-def EdgeType.color : EdgeType → String
+public def EdgeType.color : EdgeType → String
   | .extends => "blue"
   | .field => "cyan"
   | .signatureType => "orange"
@@ -56,7 +56,7 @@ def EdgeType.color : EdgeType → String
   | .defCall => "lime"
   | .docRef => "purple"
 
-def EdgeType.style : EdgeType → String
+public def EdgeType.style : EdgeType → String
   | .extends => "solid"
   | .field => "solid"
   | .signatureType => "dashed"
@@ -64,7 +64,7 @@ def EdgeType.style : EdgeType → String
   | .defCall => "solid"
   | .docRef => "dotted"
 
-def EdgeType.penwidth : EdgeType → Nat
+public def EdgeType.penwidth : EdgeType → Nat
   | .extends => 3
   | .field => 2
   | .signatureType => 1
@@ -72,7 +72,7 @@ def EdgeType.penwidth : EdgeType → Nat
   | .defCall => 2
   | .docRef => 1
 
-def EdgeType.label : EdgeType → String
+public def EdgeType.label : EdgeType → String
   | .extends => "extends"
   | .field => "field"
   | .signatureType => "sig"
@@ -180,6 +180,7 @@ public structure UnifiedGraph where
   nodeModules : NameMap Name  -- name → defining Lean module
   nodeDocstrings : NameMap String  -- name → docstring (omitted if none)
   nodeInstances : NameSet  -- names that are typeclass instances (via isInstanceCore)
+  nodeTacticObjects : NameSet := {}  -- names that are tactic infrastructure: elaborators, macros, parser/syntax decls (structural, not namespace-based)
   extendsEdges : NameMap (Array Name)
   fieldEdges : NameMap (Array Name)
   signatureEdges : NameMap (Array (Name × SigEdgeMeta))

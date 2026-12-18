@@ -19,14 +19,18 @@ other environment-level queries needed for analysis.
 
 namespace Lean
 
-/-- Return the name of the module in which a declaration was defined. -/
-public def Environment.getModuleFor? (env : Environment) (declName : Name) : Option Name :=
+/-- Return the name of the module in which `declName` was defined (imported or current). -/
+public def Environment.moduleOf? (env : Environment) (declName : Name) : Option Name :=
   match env.getModuleIdxFor? declName with
+  | some idx => env.header.moduleNames[idx.toNat]?
   | none =>
     if env.constants.map₂.contains declName then
-      env.header.mainModule
+      some env.header.mainModule
     else
       none
-  | some idx => env.header.moduleNames[idx.toNat]!
+
+/-- Return the name of the module in which a declaration was defined. -/
+public def Environment.getModuleFor? (env : Environment) (declName : Name) : Option Name :=
+  env.moduleOf? declName
 
 end Lean

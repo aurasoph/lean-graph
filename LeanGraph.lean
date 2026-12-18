@@ -8,11 +8,16 @@ module
 
 public import LeanGraph.Types
 public import LeanGraph.Export.DotFile
+public import LeanGraph.Export.DotFileUnified
 public import LeanGraph.Export.Gexf
 public import LeanGraph.Export.ModuleAggregation
 public import LeanGraph.Export.NamespaceAggregation
+public import LeanGraph.Export.NdjsonUnified
 public import LeanGraph.Graph.Filter
+public import LeanGraph.Graph.FilterCommon
+public import LeanGraph.Graph.Origin
 public import LeanGraph.Graph.ProofDeps
+public import LeanGraph.Graph.Query
 public import LeanGraph.Graph.Structures
 public import LeanGraph.Graph.TransitiveClosure
 public import LeanGraph.Graph.TypeDeps

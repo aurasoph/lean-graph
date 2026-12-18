@@ -11,6 +11,7 @@ import Lean.Class
 import Lean.DocString
 import Lean.Elab.Term
 import LeanGraph.Graph.FilterCommon
+import LeanGraph.Lean.Environment
 import LeanGraph.Lean.WithImportModules
 import LeanGraph.Util.CurrentModule
 
@@ -154,7 +155,8 @@ def exportStatements (args : List String) : IO UInt32 := do
   -- loadExts := true is required so finalizePersistentExtensions runs and populates
   -- appUnexpanderAttribute (and other extensions) from .olean entries.
   -- Without it, ppSignature cannot restore +, *, ^ notation.
-  let env ← importModules (to.map ({module := ·})) {} (trustLevel := 1024) (loadExts := true)
+  let env ← importModules (to.map ({module := ·})) {} (trustLevel := 1024)
+    (loadExts := true) (level := .private)
   let ctx   : Core.Context := { options := {}, fileName := "<input>", fileMap := default }
   let state : Core.State   := { env }
 
@@ -165,45 +167,40 @@ def exportStatements (args : List String) : IO UInt32 := do
     (to.map nameRoot) ++ [`Init, `Std, `Lean, `Batteries]
 
   let handle ← IO.FS.Handle.mk ⟨outFile⟩ IO.FS.Mode.write
-  let mut count   := 0
-  let mut skipped := 0
 
-  for (name, constInfo) in env.constants.toList do
-    -- Skip anonymous, internal, macro-scoped names
-    if name == .anonymous || name.isInternal || name.hasMacroScopes then
-      skipped := skipped + 1
-    else
-      if !shouldIncludeForExport env name includeAll then
-        skipped := skipped + 1
-      else
-        -- Resolve defining module
-        let modName : Name := match env.getModuleIdxFor? name with
-          | some idx => env.header.moduleNames[idx.toNat]!
-          | none     => .anonymous
-        let modStr := modName.toString
+  let (count, skipped) ← env.constants.foldM (init := (0, 0)) fun (count, skipped) name constInfo => do
+    -- Skip anonymous, internal, macro-scoped names (preserving user-written private decls)
+    let userName := privateToUserName name
+    if name == .anonymous || userName.isInternal || name.hasMacroScopes then
+      return (count, skipped + 1)
+    if !shouldIncludeForExport env name includeAll then
+      return (count, skipped + 1)
+    -- Resolve defining module
+    let modName : Name := (env.moduleOf? name).getD .anonymous
+    let modStr := modName.toString
 
-        -- Positive module filter: skip unless module root is in allowedRoots.
-        let isAllowed := includeInfra || allowedRoots.any (fun r => r.isPrefixOf modName)
-        if !isAllowed then
-          skipped := skipped + 1
-        else
-          -- Pretty-print the signature
-          let sigOpt ← tryGetSignature name ctx state prettyMode
-          match sigOpt with
-          | none =>
-            skipped := skipped + 1
-          | some sig =>
-            let dtype     := declTypeLabel env name constInfo
-            let docstring := ((← Lean.findDocString? env name).getD "")
-            let line  := s!"\{\"name\":\"{jsonEscape name.toString}\"," ++
-                          s!"\"module\":\"{jsonEscape modStr}\"," ++
-                          s!"\"decl_type\":\"{dtype}\"," ++
-                          s!"\"signature\":\"{jsonEscape sig}\"," ++
-                          s!"\"docstring\":\"{jsonEscape docstring}\"}"
-            handle.putStrLn line
-            count := count + 1
-            if count % 10000 == 0 then
-              IO.eprintln s!"[ExportStatements] {count} exported..."
+    -- Positive module filter: skip unless module root is in allowedRoots.
+    let isAllowed := includeInfra || allowedRoots.any (fun r => r.isPrefixOf modName)
+    if !isAllowed then
+      return (count, skipped + 1)
+    -- Pretty-print the signature
+    let sigOpt ← tryGetSignature name ctx state prettyMode
+    match sigOpt with
+    | none =>
+      return (count, skipped + 1)
+    | some sig =>
+      let dtype     := declTypeLabel env name constInfo
+      let docstring := ((← Lean.findDocString? env name).getD "")
+      let line  := s!"\{\"name\":\"{jsonEscape name.toString}\"," ++
+                    s!"\"module\":\"{jsonEscape modStr}\"," ++
+                    s!"\"decl_type\":\"{dtype}\"," ++
+                    s!"\"signature\":\"{jsonEscape sig}\"," ++
+                    s!"\"docstring\":\"{jsonEscape docstring}\"}"
+      handle.putStrLn line
+      let count := count + 1
+      if count % 10000 == 0 then
+        IO.eprintln s!"[ExportStatements] {count} exported..."
+      return (count, skipped)
 
   IO.eprintln s!"[ExportStatements] Done: {count} exported, {skipped} skipped → {outFile}"
   return 0

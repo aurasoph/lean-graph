@@ -34,6 +34,7 @@ private structure SigCtx where
   binderKind : BinderInfo   := .default
   appRole    : AppRole      := .arg
   viaProj    : Bool         := false
+  deriving Inhabited
 
 private def toBinderKind : BinderInfo → BinderKind
   | .default => .explicit | .implicit => .implicit
@@ -43,37 +44,79 @@ private def SigCtx.meta (ctx : SigCtx) : SigEdgeMeta :=
   { position := ctx.position, binderKind := toBinderKind ctx.binderKind,
     appRole := ctx.appRole, viaProj := ctx.viaProj }
 
+private def SigCtx.pack (ctx : SigCtx) : UInt8 :=
+  let p : UInt8 := match ctx.position with | .hyp => 0 | .conclusion => 1
+  let b : UInt8 := match ctx.binderKind with
+    | .default => 0 | .implicit => 1 | .strictImplicit => 2 | .instImplicit => 3
+  let r : UInt8 := match ctx.appRole with | .fn => 0 | .arg => 1
+  let v : UInt8 := if ctx.viaProj then 1 else 0
+  p ||| (b <<< 1) ||| (r <<< 3) ||| (v <<< 4)
+
 private def recordDep (name : Name) (ctx : SigCtx)
     (acc : NameMap SigEdgeMeta) : NameMap SigEdgeMeta :=
   match acc.find? name with
   | none          => acc.insert name ctx.meta
   | some existing => acc.insert name (existing.merge ctx.meta)
 
-private def collectDeps (e : Expr) (ctx : SigCtx)
-    (acc : NameMap SigEdgeMeta) : NameMap SigEdgeMeta :=
-  match e with
-  | .const name _       => recordDep name ctx acc
-  | .forallE _ dom body bi =>
-    let hypCtx  : SigCtx := { position := .hyp, binderKind := bi, appRole := .arg, viaProj := ctx.viaProj }
-    let bodyCtx : SigCtx := { ctx with position := .conclusion }
-    collectDeps body bodyCtx (collectDeps dom hypCtx acc)
-  | .app fn arg =>
-    collectDeps arg { ctx with appRole := .arg }
-      (collectDeps fn { ctx with appRole := .fn } acc)
-  | .proj typeName _ struct =>
-    let acc' := recordDep typeName { ctx with viaProj := true } acc
-    collectDeps struct { ctx with viaProj := true } acc'
-  | .lam _ dom body _  =>
-    collectDeps body ctx (collectDeps dom ctx acc)
-  | .letE _ t v body _ =>
-    collectDeps body ctx (collectDeps v ctx (collectDeps t ctx acc))
-  | .mdata _ inner      => collectDeps inner ctx acc
-  | _                   => acc  -- bvar, fvar, sort, lit, mvar
+/--
+Walk `root` collecting all referenced constants with per-edge signature metadata.
+Memoizes visited `(Expr, SigCtx.pack)` states so DAG-shared expressions (common
+in Mathlib) are visited linearly rather than exponentially.
+-/
+private def collectDeps (root : Expr) : NameMap SigEdgeMeta := Id.run do
+  let mut visited : Std.HashSet (Expr × UInt8) := {}
+  let mut acc : NameMap SigEdgeMeta := {}
+  let mut stack : Array (Expr × SigCtx) := #[(root, {})]
+  while !stack.isEmpty do
+    let (e, ctx) := stack.back!
+    stack := stack.pop
+    match e with
+    | .const name _ =>
+      acc := recordDep name ctx acc
+    | .bvar _ | .fvar _ | .sort _ | .lit _ | .mvar _ =>
+      continue
+    | _ =>
+      let key := (e, ctx.pack)
+      if visited.contains key then
+        continue
+      visited := visited.insert key
+      match e with
+      | .forallE _ dom body bi =>
+        let hypCtx  : SigCtx := { position := .hyp, binderKind := bi, appRole := .arg, viaProj := ctx.viaProj }
+        let bodyCtx : SigCtx := { ctx with position := .conclusion }
+        stack := stack.push (body, bodyCtx)
+        stack := stack.push (dom, hypCtx)
+      | .app fn arg =>
+        stack := stack.push (arg, { ctx with appRole := .arg })
+        stack := stack.push (fn, { ctx with appRole := .fn })
+      | .proj typeName _ struct =>
+        let projCtx : SigCtx := { ctx with viaProj := true }
+        acc := recordDep typeName projCtx acc
+        stack := stack.push (struct, projCtx)
+      | .lam _ dom body _ =>
+        stack := stack.push (body, ctx)
+        stack := stack.push (dom, ctx)
+      | .letE _ t v body _ =>
+        stack := stack.push (body, ctx)
+        stack := stack.push (v, ctx)
+        stack := stack.push (t, ctx)
+      | .mdata _ inner =>
+        stack := stack.push (inner, ctx)
+      | _ => pure ()
+  return acc
+
+/-- Raw type/signature dependencies of an arbitrary `Expr`, with per-edge metadata. -/
+public def rawSigEdgesExpr (e : Expr) : Array (Name × SigEdgeMeta) :=
+  (collectDeps e).toList.toArray
 
 /-- Raw type/signature dependencies of a constant: every constant appearing in its
 type, with per-edge metadata, no filtering and no parent-redirect. -/
 public def rawSigEdges (info : ConstantInfo) : Array (Name × SigEdgeMeta) :=
-  (collectDeps info.type {} {}).toList.toArray
+  rawSigEdgesExpr info.type
+
+/-- Fast raw signature dependency names without per-edge metadata. -/
+public def rawSigNames (info : ConstantInfo) : Array Name :=
+  info.type.getUsedConstants
 
 /-- Post-pass filter over raw signature edges: drop constants that fail the
 inclusion check, redirecting each to its meaningful parent when one is included. -/
@@ -96,11 +139,11 @@ public def filterSigEdges (env : Environment) (edges : Array (Name × SigEdgeMet
   return result
 
 public def typeDepsGraph (env : Environment) (includeAll : Bool := false) :
-    CoreM (NameMap (Array (Name × SigEdgeMeta))) := do
-  let mut graph : NameMap (Array (Name × SigEdgeMeta)) := {}
-  for (name, info) in env.constants.toList do
+    CoreM (NameMap (Array (Name × SigEdgeMeta))) :=
+  return env.constants.fold (init := {}) fun graph name info =>
     if shouldIncludeConstant env name includeAll then
-      graph := graph.insert name (filterSigEdges env (rawSigEdges info) includeAll)
-  return graph
+      graph.insert name (filterSigEdges env (rawSigEdges info) includeAll)
+    else
+      graph
 
 end Lean.Environment

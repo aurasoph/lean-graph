@@ -96,15 +96,19 @@ def testFilteringAPIs : CoreM Unit := do
     
   IO.println "✓ Instance detection heuristic works for common patterns"
   
-  -- Test private declaration detection works
-  let testPrivate : Name := Name.mkSimple "_private" |>.appendAfter "Test.0.Something"
-  if !testPrivate.isInternalDetail then
-    throwError "Private declaration should be detected as internal"
-    
+  -- Test internal detail detection works (after stripping private prefix)
+  let testPrivateUser : Name := mkPrivateNameCore `Test `Something
+  if (privateToUserName testPrivateUser).isInternalDetail then
+    throwError "Private user declaration should NOT be treated as internal detail after privateToUserName"
+
+  let testPrivateInternal : Name := mkPrivateNameCore `Test (`Something ++ `_proof_1)
+  if !(privateToUserName testPrivateInternal).isInternalDetail then
+    throwError "Private internal _proof_1 declaration should be detected as internal detail"
+
   let testNormal := `NormalFunction
   if testNormal.isInternalDetail then
     throwError "Normal declaration should NOT be detected as internal"
-    
+
   IO.println "✓ Private/internal declaration detection works correctly"
 
 /--
@@ -114,15 +118,15 @@ Shows the impact of including auto-generated and internal declarations.
 def demonstrateFiltering (env : Environment) : CoreM Unit := do
   IO.println "📊 Filtering behavior demonstration:"
 
-  let filteredCount := env.constants.toList.filter (fun (name, _) =>
-    Lean.Environment.shouldIncludeConstant env name false) |>.length
+  let filteredCount := env.constants.fold (init := 0) fun acc name _ =>
+    if Lean.Environment.shouldIncludeConstant env name false then acc + 1 else acc
 
-  let exhaustiveCount := env.constants.size
+  let exhaustiveCount := env.constants.fold (init := 0) fun acc _ _ => acc + 1
   let ratio := if exhaustiveCount > 0 then (100 * filteredCount) / exhaustiveCount else 0
 
   IO.println s!"  Filtered mode:   {filteredCount} declarations ({ratio}% of total)"
   IO.println s!"  Exhaustive mode: {exhaustiveCount} declarations (100%)"
-  IO.println s"  Difference:      {exhaustiveCount - filteredCount} auto-generated/internal"
+  IO.println s!"  Difference:      {exhaustiveCount - filteredCount} auto-generated/internal"
   IO.println ""
   IO.println "  Use --include-aux for exhaustive mode (all declarations)"
   IO.println "  Default: filtered mode (human-written code only)"

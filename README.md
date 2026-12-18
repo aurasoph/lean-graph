@@ -46,6 +46,7 @@ Each line of the NDJSON file is one JSON object:
   "module":      "Mathlib.Algebra.BigOperators.Group.Finset",
   "in_degree":   4201,
   "is_instance": false,
+  "is_tactic_object": false,
   "docstring":   "The sum of `f x` as `x` ranges over `s`.",
   "edges":       [ ... ]
 }
@@ -58,6 +59,7 @@ Each line of the NDJSON file is one JSON object:
 | `module` | string | Lean module the declaration is defined in |
 | `in_degree` | int | Number of other declarations that reference this one |
 | `is_instance` | bool | Whether the declaration is a registered typeclass instance |
+| `is_tactic_object` | bool | Whether the declaration is tactic/elaborator/macro/parser infrastructure |
 | `docstring` | string | Docstring text, or empty string |
 | `edges` | array | Outgoing dependency edges (see below) |
 
@@ -100,7 +102,7 @@ cd /path/to/mathlib4
 
 # Add this repo as a local dependency
 cat >> lakefile.lean << 'EOF'
-require leanGraph from "/path/to/import-graph"
+require leanGraph from "/path/to/lean-graph"
 EOF
 
 # Build the library
@@ -110,7 +112,7 @@ lake build LeanGraph
 ### 2. Generate the graph
 
 ```bash
-lake exe graph --mode unified --to Mathlib /path/to/import-graph/output/unified_graph.dot
+lake exe graph --mode unified --to Mathlib /path/to/lean-graph/output/unified_graph.dot
 ```
 
 This produces:
@@ -120,7 +122,7 @@ This produces:
 ### 3. Convert to SQLite
 
 ```bash
-cd /path/to/import-graph
+cd /path/to/lean-graph
 
 python3 docs/convert_unified.py \
   output/unified_graph.dot \

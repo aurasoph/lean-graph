@@ -27,7 +27,7 @@ public def importsOf (env : Environment) (n : Name) : Array Name :=
   if n = env.header.mainModule then
     env.header.imports.map Import.module
   else match env.getModuleIdx? n with
-    | .some idx => env.header.moduleData[idx.toNat]!.imports.map Import.module |>.erase `Init
+    | .some idx => env.header.moduleData[idx.toNat]!.imports.map Import.module |>.filter (· != `Init)
     | .none => #[]
 
 /--

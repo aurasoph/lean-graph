@@ -36,11 +36,15 @@ private def isBlackListed (env : Environment) (declName : Name) : Bool :=
   || isMatcherCore env declName
 
 /-- Get number of non-blacklisted declarations per file. -/
-private def getNumberOfDeclsPerFile (env: Environment) : NameMap Nat :=
-  env.const2ModIdx.fold (fun acc n (idx : ModuleIdx) =>
-    let mod := env.allImportedModuleNames[idx]!
-    if isBlackListed env n then acc else acc.insert mod ((acc.getD mod 0) + 1)
-    ) {}
+private def getNumberOfDeclsPerFile (env : Environment) : NameMap Nat :=
+  env.constants.fold (init := {}) fun acc n _ =>
+    match env.getModuleIdxFor? n with
+    | none => acc
+    | some idx =>
+      match env.header.moduleNames[idx.toNat]? with
+      | none => acc
+      | some mod =>
+        if isBlackListed env n then acc else acc.insert mod ((acc.getD mod 0) + 1)
 
 /-- Gexf template for a node in th graph. -/
 private def Gexf.nodeTemplate (n module : Name) (size : Nat) := s!"<node id=\"{n}\" label=\"{n}\"><attvalues><attvalue for=\"0\" value=\"{size}\" /><attvalue for=\"1\" value=\"{module.isPrefixOf n}\" /></attvalues></node>\n          "

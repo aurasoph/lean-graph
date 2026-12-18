@@ -16,7 +16,9 @@ import LeanGraphTest.ToTarget
 import LeanGraphTest.WithSorry.Def
 import LeanGraphTest.WithSorry.Thm
 
--- Test suites
+-- Test suites & fixtures
+import LeanGraphTest.Fixtures
+import LeanGraphTest.ModulePublicApiTest
 import LeanGraphTest.RegressionTests
 import LeanGraphTest.ProofDepsTests
 import LeanGraphTest.UnifiedGraphTests

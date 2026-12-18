@@ -4,32 +4,59 @@ Released under Apache 2.0 license as described in the file LICENSE.
 Authors: Evan Wang
 -/
 
+import Lean
+import LeanGraphTest.ModulePublicApiTest
+import LeanGraphTest.ProofDepsTests
+import LeanGraphTest.UnifiedGraphTests
+import LeanGraphTest.FilteringTests
+import LeanGraphTest.RegressionTests
+
 /-!
 # Test Executable
 
-Entry point for the test suite. Run with: `lake exe test`
-
-Currently a placeholder that will execute regression tests once the test
-infrastructure is fully integrated. The regression tests are defined in
-LeanGraphTest/RegressionTests.lean.
+Entry point for the LeanGraph test suite. Run with: `lake exe test`
 -/
+
+open Lean
 
 def main : IO UInt32 := do
   IO.println "════════════════════════════════════════"
   IO.println "  LeanGraph Test Suite"
   IO.println "════════════════════════════════════════"
-  IO.println ""
-  IO.println "✓ Test framework initialized"
-  IO.println ""
-  IO.println "Regression tests available in:"
-  IO.println "  - LeanGraphTest/RegressionTests.lean"
-  IO.println ""
-  IO.println "To extend the test suite:"
-  IO.println "  1. Add test functions to RegressionTests.lean"
-  IO.println "  2. Create specialized test modules (UnifiedGraphTests, FilteringTests, etc.)"
-  IO.println "  3. Integrate with MainTest to run all suites"
-  IO.println ""
+
+  initSearchPath (← findSysroot)
+  unsafe Lean.enableInitializersExecution
+  let modules : Array Name := #[
+    `LeanGraphTest.Fixtures,
+    `LeanGraphTest.ProofDepsTests,
+    `LeanGraphTest.AnotherFileWithTransitiveImports
+  ]
+  let env ← importModules (modules.map ({ module := · })) {}
+    (trustLevel := 1024) (loadExts := true) (level := .private)
+
+  let mut failures : Nat := 0
+  let runSuite (label : String) (action : IO Unit) : IO Nat := do
+    try
+      action
+      return 0
+    catch e =>
+      IO.eprintln s!"✗ {label} FAILED: {e}"
+      return 1
+
+  failures := failures + (← runSuite "ModulePublicApiTest" (LeanGraphTest.ModulePublicApi.verifyPublicApi env))
+  failures := failures + (← runSuite "ProofDepsTests" (LeanGraphTest.ProofDeps.runProofDepsTests env))
+  failures := failures + (← runSuite "UnifiedGraphTests" (LeanGraphTest.runUnifiedGraphTests env))
+  failures := failures + (← runSuite "FilteringTests" (LeanGraphTest.runFilteringTests env))
+  failures := failures + (← runSuite "RegressionTests.testFilteringAPIs" (do
+    let _ ← LeanGraphTest.testFilteringAPIs.toIO
+      { fileName := "<test>", fileMap := default } { env }))
+
   IO.println "════════════════════════════════════════"
-  IO.println "  ✅ Test Infrastructure Ready"
-  IO.println "════════════════════════════════════════"
-  return 0
+  if failures == 0 then
+    IO.println "  ✅ All LeanGraph tests passed!"
+    IO.println "════════════════════════════════════════"
+    return 0
+  else
+    IO.eprintln s!"  ❌ {failures} test suite(s) failed"
+    IO.println "════════════════════════════════════════"
+    return 1

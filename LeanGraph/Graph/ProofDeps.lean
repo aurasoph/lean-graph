@@ -64,10 +64,45 @@ public def valueDeps (env : Environment) (name : Name) (info : ConstantInfo) : A
   | .defnInfo val =>
     let direct := val.value.getUsedConstants
     let irredDeps := irreducibleDefDeps env name val.value
-    (direct ++ irredDeps).toList.eraseDups.toArray
+    if irredDeps.isEmpty then
+      direct
+    else
+      let seen : NameSet := direct.foldl (·.insert ·) {}
+      (irredDeps.foldl (init := (direct, seen)) fun (acc, s) d =>
+        if s.contains d then (acc, s) else (acc.push d, s.insert d)).1
   | _ => match info.value? with
     | some v => v.getUsedConstants
     | none => #[]
+
+/--
+Complete kernel value dependencies of a constant: extends `valueDeps` to also
+collect kernel auxiliary dependencies for `.inductInfo` (`ctors` and mutual
+siblings in `all`) and `.recInfo` (constants referenced in `rules.rhs`).
+-/
+public def valueDepsComplete (env : Environment) (name : Name) (info : ConstantInfo) : Array Name :=
+  match info with
+  | .inductInfo val => Id.run do
+    let mut out : Array Name := #[]
+    let mut seen : NameSet := {}
+    for c in val.ctors do
+      if !seen.contains c then
+        out := out.push c
+        seen := seen.insert c
+    for m in val.all do
+      if m != name && !seen.contains m then
+        out := out.push m
+        seen := seen.insert m
+    return out
+  | .recInfo val => Id.run do
+    let mut out : Array Name := #[]
+    let mut seen : NameSet := {}
+    for rule in val.rules do
+      for c in rule.rhs.getUsedConstants do
+        if !seen.contains c then
+          out := out.push c
+          seen := seen.insert c
+    return out
+  | _ => valueDeps env name info
 
 private def applyTransitiveClosureChunked (env : Environment) (deps : Array Name)
     (includeAll : Bool := false) : CoreM (Array Name) :=
@@ -77,39 +112,34 @@ private def applyTransitiveClosureChunked (env : Environment) (deps : Array Name
 public def proofDepsGraphStreaming (env : Environment)
     (handle : IO.FS.Handle)
     (includeAll : Bool := false) : CoreM Unit := do
-  let mut processedCount := 0
-  let mut skippedCount := 0
-  let mut edgeCount := 0
-  let mut isolatedNodes := 0
-  let allConstants := env.constants.toList
-  let totalCount := allConstants.length
+  let totalCount := env.constants.fold (init := 0) fun n _ _ => n + 1
 
   IO.eprintln "Starting proof-deps graph generation (streaming)..."
 
-  for (name, info) in allConstants do
-    processedCount := processedCount + 1
+  let (processedCount, skippedCount, edgeCount, isolatedNodes) ←
+    env.constants.foldM (init := (0, 0, 0, 0)) fun (processedCount, skippedCount, edgeCount, isolatedNodes) name info => do
+      let processedCount := processedCount + 1
 
-    if processedCount % 5000 == 0 then
-      IO.eprintln s!"Processing constant {processedCount}/{totalCount}: {name}"
+      if processedCount % 5000 == 0 then
+        IO.eprintln s!"Processing constant {processedCount}/{totalCount}: {name}"
 
-    if !shouldIncludeConstantInProofDeps env name includeAll then
-      skippedCount := skippedCount + 1
-      continue
+      if !shouldIncludeConstantInProofDeps env name includeAll then
+        return (processedCount, skippedCount + 1, edgeCount, isolatedNodes)
 
-    let deps := valueDeps env name info
+      let deps := valueDeps env name info
+      let processedDeps ← applyTransitiveClosureForProofDeps env deps includeAll
 
-    let processedDeps ← applyTransitiveClosureForProofDeps env deps includeAll
-
-    if processedDeps.isEmpty then
-      handle.putStrLn s!"  \"{name}\";"
-      isolatedNodes := isolatedNodes + 1
-    else
-      for dep in processedDeps do
-        handle.putStrLn s!"  \"{dep}\" -> \"{name}\";"
-        edgeCount := edgeCount + 1
-
-      if edgeCount % 1000 == 0 then
-        _ ← handle.flush
+      if processedDeps.isEmpty then
+        handle.putStrLn s!"  \"{name}\";"
+        return (processedCount, skippedCount, edgeCount, isolatedNodes + 1)
+      else
+        let mut edgeCount := edgeCount
+        for dep in processedDeps do
+          handle.putStrLn s!"  \"{dep}\" -> \"{name}\";"
+          edgeCount := edgeCount + 1
+        if edgeCount % 1000 == 0 then
+          _ ← handle.flush
+        return (processedCount, skippedCount, edgeCount, isolatedNodes)
 
   IO.eprintln s!"Completed: {processedCount} constants iterated, {skippedCount} skipped, {edgeCount} edges, {isolatedNodes} isolated nodes"
 
@@ -118,28 +148,24 @@ Build a proof dependencies graph from the Lean environment.
 -/
 public def proofDepsGraph (env : Environment) (includeAll : Bool := false) :
     CoreM (NameMap (Array Name)) := do
-  let mut graph : NameMap (Array Name) := {}
-  let mut processedCount := 0
-  let mut skippedCount := 0
-
   IO.eprintln "Starting proof-deps graph generation..."
 
-  for (name, info) in env.constants.toList do
-    processedCount := processedCount + 1
+  let (graph, processedCount, skippedCount) ←
+    env.constants.foldM (init := ({}, 0, 0)) fun (graph, processedCount, skippedCount) name info => do
+      let processedCount := processedCount + 1
 
-    if processedCount % 5000 == 0 then
-      IO.eprintln s!"Processing constant {processedCount}: {name}"
+      if processedCount % 5000 == 0 then
+        IO.eprintln s!"Processing constant {processedCount}: {name}"
 
-    if !shouldIncludeConstantInProofDeps env name includeAll then
-      skippedCount := skippedCount + 1
-      continue
+      if !shouldIncludeConstantInProofDeps env name includeAll then
+        return (graph, processedCount, skippedCount + 1)
 
-    match info with
-    | .thmInfo _ | .defnInfo _ | .axiomInfo _ =>
-      let processedDeps ← applyTransitiveClosureForProofDeps env (valueDeps env name info) includeAll
-      graph := graph.insert name processedDeps
-    | _ =>
-      continue
+      match info with
+      | .thmInfo _ | .defnInfo _ | .axiomInfo _ =>
+        let processedDeps ← applyTransitiveClosureForProofDeps env (valueDeps env name info) includeAll
+        return (graph.insert name processedDeps, processedCount, skippedCount)
+      | _ =>
+        return (graph, processedCount, skippedCount)
 
   IO.eprintln s!"Completed: {processedCount} constants iterated, {skippedCount} skipped"
   return graph

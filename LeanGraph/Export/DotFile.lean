@@ -28,8 +28,6 @@ private def isInModule (module : Option Name) (n : Name) := match module with
   | none => false
 
 /--
-<<<<<<< HEAD
-=======
 Write an import graph directly to a file handle in ".dot" format.
 This streaming version avoids building the entire string in memory,
 which is important for large graphs (1M+ edges).
@@ -81,20 +79,10 @@ public def writeDotGraph
   _ ← handle.flush
 
 /--
->>>>>>> 610c170 (fixed I/O bottlenecks)
 Write an import graph, represented as a `NameMap (Array Name)` to the ".dot" graph format.
-<<<<<<< HEAD
-* Nodes in the `unused` set will be shaded light gray.
-* If `markedPackage` is provided:
-  * Nodes which start with the `markedPackage` will be highlighted in green and drawn closer together.
-  * Edges from `directDeps` into the module are highlighted in green
-  * Nodes in `directDeps` are marked with a green border and green text.
-  * Nodes in `withSorry` are highlighted in gold.
-=======
 
 Note: For very large graphs (1M+ edges), consider using `writeDotGraph` instead
 to stream directly to a file and avoid memory issues.
->>>>>>> ccf9d1a (Remove visualization attributes from DOT exports)
 -/
 public def asDotGraph
     (graph : NameMap (Array Name))

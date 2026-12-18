@@ -72,29 +72,33 @@ Build the structure/typeclass relationship graph, distinguishing between
 inheritance (extends) and composition (fields).
 -/
 public def analyzeStructures (env : Environment) (includeAll : Bool := false) : CoreM StructureAnalysis := do
-  let mut extendsEdges : NameMap (Array Name) := {}
-  let mut fieldEdges : NameMap (Array Name) := {}
-  let mut allNodes : NameSet := {}
+  let (extendsEdges, fieldEdges, allNodes) ←
+    env.constants.foldM (init := ({}, {}, {})) fun (extendsEdges, fieldEdges, allNodes) name _ => do
+      if !shouldIncludeConstant env name includeAll then
+        return (extendsEdges, fieldEdges, allNodes)
 
-  for (name, _) in env.constants.toList do
-    if !shouldIncludeConstant env name includeAll then continue
+      if let some _sinfo := Lean.getStructureInfo? env name then
+        let mut allNodes := allNodes.insert name
+        let mut extendsEdges := extendsEdges
+        let mut fieldEdges := fieldEdges
 
-    if let some _sinfo := Lean.getStructureInfo? env name then
-      allNodes := allNodes.insert name
+        -- 1. Inheritance edges
+        let parents := getParentStructures env name
+        let filteredParents ← applyTransitiveClosure env parents includeAll
+        if filteredParents.size > 0 then
+          extendsEdges := extendsEdges.insert name filteredParents
+          for p in filteredParents do allNodes := allNodes.insert p
 
-      -- 1. Inheritance edges
-      let parents := getParentStructures env name
-      let filteredParents ← applyTransitiveClosure env parents includeAll
-      if filteredParents.size > 0 then
-        extendsEdges := extendsEdges.insert name filteredParents
-        for p in filteredParents do allNodes := allNodes.insert p
+        -- 2. Field dependencies
+        let fields := getFieldDependencies env name
+        let filteredFields ← applyTransitiveClosure env fields includeAll
+        if filteredFields.size > 0 then
+          fieldEdges := fieldEdges.insert name filteredFields
+          for f in filteredFields do allNodes := allNodes.insert f
 
-      -- 2. Field dependencies
-      let fields := getFieldDependencies env name
-      let filteredFields ← applyTransitiveClosure env fields includeAll
-      if filteredFields.size > 0 then
-        fieldEdges := fieldEdges.insert name filteredFields
-        for f in filteredFields do allNodes := allNodes.insert f
+        return (extendsEdges, fieldEdges, allNodes)
+      else
+        return (extendsEdges, fieldEdges, allNodes)
 
   return { extendsEdges := extendsEdges, fieldEdges := fieldEdges, allNodes := allNodes }
 
@@ -114,7 +118,10 @@ public def structuresGraph (env : Environment) (includeAll : Bool := false) : Co
   -- Merge field edges
   for (name, fields) in analysis.fieldEdges.toList do
     let existing := combined.find? name |>.getD #[]
-    combined := combined.insert name ((existing ++ fields).toList.eraseDups.toArray)
+    let seen : NameSet := existing.foldl (·.insert ·) {}
+    let merged := (fields.foldl (init := (existing, seen)) fun (acc, s) f =>
+      if s.contains f then (acc, s) else (acc.push f, s.insert f)).1
+    combined := combined.insert name merged
 
   return combined
 

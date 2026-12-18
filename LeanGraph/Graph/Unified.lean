@@ -9,19 +9,23 @@ module
 public import Lean.Environment
 public import Lean.CoreM
 public import LeanGraph.Types
+public import LeanGraph.Graph.FilterCommon
+public import LeanGraph.Lean.Environment
+public import LeanGraph.Graph.Origin
 import Lean.Data.NameMap.Basic
 import Lean.Structure
 import Lean.Class
 import Lean.DocString
+import Lean.DocString.Extension
 import Lean.Meta.Instances
 import LeanGraph.Graph.Structures
 import LeanGraph.Graph.TypeDeps
 import LeanGraph.Graph.ProofDeps
 import LeanGraph.Graph.TransitiveClosure
-public import LeanGraph.Graph.FilterCommon
 
 open Lean
 open LeanGraph.Types
+open LeanGraph.Origin
 
 /-!
 # Unified Dependency Graph
@@ -49,7 +53,7 @@ Edge Types:
 namespace LeanGraph.Unified
 
 /-- Classify a constant's declaration type -/
-def classifyDeclarationType (env : Environment) (name : Name) : DeclarationType :=
+public def classifyDeclarationType (env : Environment) (name : Name) : DeclarationType :=
   match env.find? name with
   | none => .other
   | some info =>
@@ -78,12 +82,6 @@ def nodesFromSigMap (graph : NameMap (Array (Name × SigEdgeMeta))) : NameSet :=
     let acc := acc.insert name
     deps.foldl (fun acc (dep, _) => acc.insert dep) acc
   ) ∅
-
-/-- The module that defines `name`, when it comes from an imported module. -/
-private def moduleOf (env : Environment) (name : Name) : Name :=
-  match env.getModuleIdxFor? name with
-  | some idx => env.header.moduleNames[idx.toNat]!
-  | none => .anonymous
 
 /-!
 ## Docstring backtick reference extraction
@@ -132,9 +130,8 @@ that resolve to known, included declarations.
 -/
 private def buildDocRefEdges (env : Environment) (included : NameSet) :
     CoreM (NameMap (Array Name)) := do
-  let mut docRefEdges : NameMap (Array Name) := {}
-  for (name, _) in env.constants.toList do
-    if !included.contains name then continue
+  env.constants.foldM (init := {}) fun docRefEdges name _ => do
+    if !included.contains name then return docRefEdges
     if let some docStr ← Lean.findDocString? env name then
       let refStrs := extractDocRefNames docStr
       let mut validRefs : Array Name := #[]
@@ -144,8 +141,157 @@ private def buildDocRefEdges (env : Environment) (included : NameSet) :
            refName != name && !validRefs.contains refName then
           validRefs := validRefs.push refName
       if !validRefs.isEmpty then
-        docRefEdges := docRefEdges.insert name validRefs
-  return docRefEdges
+        return docRefEdges.insert name validRefs
+    return docRefEdges
+
+/-- Configuration options for building the raw kernel dependency graph. -/
+public structure RawGraphConfig where
+  /-- Optional predicate selecting which defining modules to include (e.g. scope prefix filter). -/
+  moduleFilter   : Option (Name → Bool) := none
+  /-- Whether to populate `nodeDocstrings`. -/
+  withDocstrings : Bool := false
+  /-- Whether to extract full per-edge `SigEdgeMeta` (`rawSigEdges`) vs fast names-only (`rawSigNames`). -/
+  withSigMeta    : Bool := true
+  /-- Whether to include kernel auxiliary deps for inductives (`ctors`, `all`) and recursors (`rules.rhs`). -/
+  withKernelAux  : Bool := false
+  /-- Whether to emit progress messages to stderr (used by `rawUnifiedGraphWith`). -/
+  verbose        : Bool := false
+  deriving Inhabited
+
+private def pureDocString? (env : Environment) (name : Name) : Option String :=
+  Lean.docStringExt.find? (level := .exported) env name <|>
+    Lean.docStringExt.find? (level := .server) env name
+
+private def sigEdgesFor (cfg : RawGraphConfig) (info : ConstantInfo) :
+    Array (Name × SigEdgeMeta) :=
+  if cfg.withSigMeta then
+    Lean.Environment.rawSigEdges info
+  else
+    (Lean.Environment.rawSigNames info).map (·, default)
+
+private def valDepsFor (cfg : RawGraphConfig) (env : Environment) (name : Name)
+    (info : ConstantInfo) : Array Name :=
+  if cfg.withKernelAux then
+    Lean.Environment.valueDepsComplete env name info
+  else
+    Lean.Environment.valueDeps env name info
+
+/--
+Pure, configurable builder for the raw kernel dependency graph.
+
+Walks `env.constants` via `fold` (zero `toList` materialization, no `CoreM` / `IO`),
+optionally scoped to modules matching `cfg.moduleFilter`. Tags instances and
+structural tactic/syntax objects (`nodeTacticObjects`).
+-/
+public def buildRawKernelGraph (env : Environment) (cfg : RawGraphConfig := {}) : UnifiedGraph :=
+  let elabSet := buildElabDeclSet env
+  let init : UnifiedGraph := {
+    nodes := {}, nodeTypes := {}, nodeModules := {}, nodeDocstrings := {},
+    nodeInstances := {}, nodeTacticObjects := {},
+    signatureEdges := {}, proofEdges := {}, defEdges := {},
+    extendsEdges := {}, fieldEdges := {}, docRefEdges := {}
+  }
+  env.constants.fold (init := init) fun g name info =>
+    let owner? := env.moduleOf? name
+    let includeMod := match cfg.moduleFilter with
+      | none => true
+      | some pred => match owner? with
+        | some mod => pred mod
+        | none => false
+    if !includeMod then g
+    else
+      let dt := classifyDeclarationType env name
+      let nodeDocstrings :=
+        if cfg.withDocstrings then
+          match pureDocString? env name with
+          | some doc => if doc.isEmpty then g.nodeDocstrings else g.nodeDocstrings.insert name doc
+          | none => g.nodeDocstrings
+        else g.nodeDocstrings
+      let nodeInstances :=
+        if Lean.Meta.isInstanceCore env name then g.nodeInstances.insert name
+        else g.nodeInstances
+      let nodeTacticObjects :=
+        if isTacticObject elabSet name info then g.nodeTacticObjects.insert name
+        else g.nodeTacticObjects
+      let sig := sigEdgesFor cfg info
+      let signatureEdges :=
+        if sig.isEmpty then g.signatureEdges else g.signatureEdges.insert name sig
+      let vals := valDepsFor cfg env name info
+      let (proofEdges, defEdges) :=
+        if vals.isEmpty then (g.proofEdges, g.defEdges)
+        else if dt == .theorem then (g.proofEdges.insert name vals, g.defEdges)
+        else (g.proofEdges, g.defEdges.insert name vals)
+      { g with
+        nodes := g.nodes.insert name
+        nodeTypes := g.nodeTypes.insert name dt
+        nodeModules := g.nodeModules.insert name (owner?.getD .anonymous)
+        nodeDocstrings
+        nodeInstances
+        nodeTacticObjects
+        signatureEdges
+        proofEdges
+        defEdges
+      }
+
+/--
+Build the raw, unfiltered kernel dependency graph in `CoreM` with configurable options.
+Uses `Lean.findDocString?` when `cfg.withDocstrings` is `true` so builtin and
+extension docstrings are also resolved.
+-/
+public def rawUnifiedGraphWith (env : Environment) (cfg : RawGraphConfig := {}) :
+    CoreM UnifiedGraph := do
+  if cfg.verbose then
+    IO.eprintln "[Raw] Building raw kernel dependency graph..."
+  let elabSet := buildElabDeclSet env
+  let init : UnifiedGraph := {
+    nodes := {}, nodeTypes := {}, nodeModules := {}, nodeDocstrings := {},
+    nodeInstances := {}, nodeTacticObjects := {},
+    signatureEdges := {}, proofEdges := {}, defEdges := {},
+    extendsEdges := {}, fieldEdges := {}, docRefEdges := {}
+  }
+  let (g, _) ← env.constants.foldM (init := (init, 0)) fun (g, processed) name info => do
+    let owner? := env.moduleOf? name
+    let includeMod := match cfg.moduleFilter with
+      | none => true
+      | some pred => match owner? with
+        | some mod => pred mod
+        | none => false
+    if !includeMod then
+      return (g, processed)
+    let processed := processed + 1
+    if cfg.verbose && processed % 20000 == 0 then
+      IO.eprintln s!"[Raw] Processing constant {processed}: {name}"
+    let dt := classifyDeclarationType env name
+    let mut nodeDocstrings := g.nodeDocstrings
+    if cfg.withDocstrings then
+      if let some doc ← Lean.findDocString? env name then
+        if !doc.isEmpty then nodeDocstrings := nodeDocstrings.insert name doc
+    let nodeInstances :=
+      if Lean.Meta.isInstanceCore env name then g.nodeInstances.insert name
+      else g.nodeInstances
+    let nodeTacticObjects :=
+      if isTacticObject elabSet name info then g.nodeTacticObjects.insert name
+      else g.nodeTacticObjects
+    let sig := sigEdgesFor cfg info
+    let signatureEdges :=
+      if sig.isEmpty then g.signatureEdges else g.signatureEdges.insert name sig
+    let vals := valDepsFor cfg env name info
+    let (proofEdges, defEdges) :=
+      if vals.isEmpty then (g.proofEdges, g.defEdges)
+      else if dt == .theorem then (g.proofEdges.insert name vals, g.defEdges)
+      else (g.proofEdges, g.defEdges.insert name vals)
+    return ({ g with
+      nodes := g.nodes.insert name
+      nodeTypes := g.nodeTypes.insert name dt
+      nodeModules := g.nodeModules.insert name (owner?.getD .anonymous)
+      nodeDocstrings
+      nodeInstances
+      nodeTacticObjects
+      signatureEdges
+      proofEdges
+      defEdges
+    }, processed)
+  return g
 
 /--
 Build the raw, unfiltered kernel dependency graph — the primary graph object.
@@ -156,45 +302,8 @@ edges (for everything else with a value) are `getUsedConstants` over its value.
 No filtering, no expand-through, no parent-redirect. Structure/field/docref
 overlays are left empty — they are not kernel dependencies (see `unifiedGraph`).
 -/
-public def rawUnifiedGraph (env : Environment) : CoreM UnifiedGraph := do
-  IO.eprintln "[Raw] Building raw kernel dependency graph..."
-  let mut nodes         : NameSet := {}
-  let mut nodeTypes     : NameMap DeclarationType := {}
-  let mut nodeModules   : NameMap Name := {}
-  let mut nodeDocstrings: NameMap String := {}
-  let mut nodeInstances : NameSet := {}
-  let mut signatureEdges: NameMap (Array (Name × SigEdgeMeta)) := {}
-  let mut proofEdges    : NameMap (Array Name) := {}
-  let mut defEdges      : NameMap (Array Name) := {}
-  let mut processed := 0
-
-  for (name, info) in env.constants.toList do
-    processed := processed + 1
-    if processed % 20000 == 0 then
-      IO.eprintln s!"[Raw] Processing constant {processed}: {name}"
-
-    nodes := nodes.insert name
-    let dt := classifyDeclarationType env name
-    nodeTypes := nodeTypes.insert name dt
-    nodeModules := nodeModules.insert name (moduleOf env name)
-    if let some doc ← Lean.findDocString? env name then
-      if !doc.isEmpty then nodeDocstrings := nodeDocstrings.insert name doc
-    if Lean.Meta.isInstanceCore env name then
-      nodeInstances := nodeInstances.insert name
-
-    let sig := Lean.Environment.rawSigEdges info
-    if !sig.isEmpty then signatureEdges := signatureEdges.insert name sig
-
-    let vals := Lean.Environment.valueDeps env name info
-    if !vals.isEmpty then
-      if dt == .theorem then proofEdges := proofEdges.insert name vals
-      else defEdges := defEdges.insert name vals
-
-  return {
-    nodes, nodeTypes, nodeModules, nodeDocstrings, nodeInstances,
-    signatureEdges, proofEdges, defEdges,
-    extendsEdges := {}, fieldEdges := {}, docRefEdges := {}
-  }
+public def rawUnifiedGraph (env : Environment) : CoreM UnifiedGraph :=
+  rawUnifiedGraphWith env { withDocstrings := true, verbose := true }
 
 /--
 Derive the readable (filtered) view from the raw graph.
@@ -207,36 +316,35 @@ the raw graph.
 public def UnifiedGraph.readableView (env : Environment) (raw : UnifiedGraph)
     (includeAll : Bool := false) : CoreM UnifiedGraph := do
   -- Inclusion sets: the filter predicate, computed once.
-  let mut included      : NameSet := {}
-  let mut proofIncluded : NameSet := {}
-  for (name, _) in env.constants.toList do
-    if Lean.Environment.shouldIncludeConstant env name includeAll then
-      included := included.insert name
-    if Lean.Environment.shouldIncludeConstantInProofDeps env name includeAll then
-      proofIncluded := proofIncluded.insert name
+  let (included, proofIncluded) := env.constants.fold (init := (({} : NameSet), ({} : NameSet)))
+    fun (inc, pInc) name _ =>
+      let inc := if Lean.Environment.shouldIncludeConstant env name includeAll
+                 then inc.insert name else inc
+      let pInc := if Lean.Environment.shouldIncludeConstantInProofDeps env name includeAll
+                  then pInc.insert name else pInc
+      (inc, pInc)
 
   -- Kernel edges: filter the raw signature and value edges.
   IO.eprintln "[Unified] Filtering signature edges..."
-  let mut signatureEdges : NameMap (Array (Name × SigEdgeMeta)) := {}
-  for name in included.toList do
-    let rawSig := raw.signatureEdges.find? name |>.getD #[]
-    signatureEdges := signatureEdges.insert name
-      (Lean.Environment.filterSigEdges env rawSig includeAll)
+  let signatureEdges : NameMap (Array (Name × SigEdgeMeta)) :=
+    included.foldl (init := {}) fun acc name =>
+      let rawSig := raw.signatureEdges.find? name |>.getD #[]
+      acc.insert name (Lean.Environment.filterSigEdges env rawSig includeAll)
 
   IO.eprintln "[Unified] Filtering proof and definition edges..."
-  let mut proofEdges : NameMap (Array Name) := {}
-  let mut defEdges   : NameMap (Array Name) := {}
-  for (name, info) in env.constants.toList do
-    if !proofIncluded.contains name then continue
-    match info with
-    | .thmInfo _ | .defnInfo _ | .axiomInfo _ =>
-      let dt := raw.nodeTypes.find? name |>.getD .other
-      let rawVals := (if dt == .theorem then raw.proofEdges.find? name
-                      else raw.defEdges.find? name).getD #[]
-      let processed ← Lean.Environment.applyTransitiveClosureForProofDeps env rawVals includeAll
-      if dt == .theorem then proofEdges := proofEdges.insert name processed
-      else defEdges := defEdges.insert name processed
-    | _ => pure ()
+  let (proofEdges, defEdges) ← env.constants.foldM
+    (init := (({} : NameMap (Array Name)), ({} : NameMap (Array Name))))
+    fun (proofEdges, defEdges) name info => do
+      if !proofIncluded.contains name then return (proofEdges, defEdges)
+      match info with
+      | .thmInfo _ | .defnInfo _ | .axiomInfo _ =>
+        let dt := raw.nodeTypes.find? name |>.getD .other
+        let rawVals := (if dt == .theorem then raw.proofEdges.find? name
+                        else raw.defEdges.find? name).getD #[]
+        let processed ← Lean.Environment.applyTransitiveClosureForProofDeps env rawVals includeAll
+        if dt == .theorem then return (proofEdges.insert name processed, defEdges)
+        else return (proofEdges, defEdges.insert name processed)
+      | _ => return (proofEdges, defEdges)
 
   -- Overlays that are not part of the raw kernel graph.
   IO.eprintln "[Unified] Analyzing structures..."
@@ -257,16 +365,18 @@ public def UnifiedGraph.readableView (env : Environment) (raw : UnifiedGraph)
     acc.insert name (raw.nodeTypes.find? name |>.getD .other)) {}
   let nodeModules : NameMap Name := allNodes.foldl (fun acc name =>
     acc.insert name (raw.nodeModules.find? name |>.getD .anonymous)) {}
-  let mut nodeDocstrings : NameMap String := {}
-  let mut nodeInstances : NameSet := {}
-  for name in allNodes.toList do
-    if let some doc := raw.nodeDocstrings.find? name then
-      nodeDocstrings := nodeDocstrings.insert name doc
-    if raw.nodeInstances.contains name then
-      nodeInstances := nodeInstances.insert name
+  let (nodeDocstrings, nodeInstances, nodeTacticObjects) :=
+    allNodes.foldl (init := (({} : NameMap String), ({} : NameSet), ({} : NameSet)))
+      fun (docs, insts, tacs) name =>
+      let docs := match raw.nodeDocstrings.find? name with
+        | some doc => docs.insert name doc
+        | none => docs
+      let insts := if raw.nodeInstances.contains name then insts.insert name else insts
+      let tacs := if raw.nodeTacticObjects.contains name then tacs.insert name else tacs
+      (docs, insts, tacs)
 
   return {
-    nodes := allNodes, nodeTypes, nodeModules, nodeDocstrings, nodeInstances,
+    nodes := allNodes, nodeTypes, nodeModules, nodeDocstrings, nodeInstances, nodeTacticObjects,
     extendsEdges := structures.extendsEdges, fieldEdges := structures.fieldEdges,
     signatureEdges, proofEdges, defEdges, docRefEdges
   }
